@@ -5,7 +5,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BusinessConnection
+    BusinessConnection, BusinessMessagesDeleted
 )
 from aiogram.enums import ChatType
 
@@ -29,7 +29,7 @@ muted_chats = {}
 # Хранилище ID владельцев бизнес-аккаунтов
 business_owners = {}
 
-# Хранилище сообщений для слежки: {business_connection_id: {message_id: {text, user_id, user_name}}}
+# Хранилище сообщений для слежки: {business_connection_id: {message_id: {text, user_id, user_name, chat_id}}}
 tracked_messages = {}
 
 # --- Клавиатуры ---
@@ -60,17 +60,15 @@ async def show_commands(callback: CallbackQuery):
         "• `.unmute` — выключить режим мута\n"
         "• `.spam [кол-во] [текст]` — спам с прогресс-баром\n"
         "• `.l [текст]` — сердечко с текстом\n"
+        "• `.f [текст]` — эффект печатной машинки\n"
         "• `.help` — показать это сообщение\n\n"
-        "💡 Бот также следит за удалением и изменением сообщений в чатах, "
-        "где он подключен как секретарь."
+        "💡 Бот также следит за удалением и изменением сообщений."
     )
     await callback.message.answer(commands_text, parse_mode="Markdown")
     await callback.answer()
 
 # --- Функция генерации красивого сердечка ---
 def make_heart_text(text: str) -> str:
-    """Генерирует большое сердце из эмодзи с текстом внутри."""
-    # Ширина сердца — 11 эмодзи (чтобы текст поместился)
     lines = [
         " 💝💗💝   💝💗💝 ",
         "💗💝💗💝💗💝💗💝💗",
@@ -85,13 +83,8 @@ def make_heart_text(text: str) -> str:
         "       💗💝       ",
         "        💗        ",
     ]
-    
-    # Центрируем текст внутри сердца (в строке с текстом)
-    # Заменяем одну из средних строк на текст с сердечками по бокам
     center_line = f"💗  {text}  💗"
-    # Вставляем текст в 4-5 строку (середина сердца)
     lines.insert(5, center_line)
-    
     return "\n".join(lines)
 
 # --- Главный обработчик бизнес-сообщений ---
@@ -126,7 +119,6 @@ async def handle_business_message(message: Message, bot: Bot):
             "user_name": message.from_user.full_name if message.from_user else "Неизвестный",
             "chat_id": chat_id
         }
-        # Ограничиваем размер кэша (чтобы не жрал память)
         if len(tracked_messages[message.business_connection_id]) > 1000:
             oldest = list(tracked_messages[message.business_connection_id].keys())[0]
             del tracked_messages[message.business_connection_id][oldest]
@@ -152,7 +144,8 @@ async def handle_business_message(message: Message, bot: Bot):
                 "📋 **Команды:**\n"
                 "`.mute` / `.unmute` — мут\n"
                 "`.spam [кол-во] [текст]` — спам\n"
-                "`.l [текст]` — сердечко"
+                "`.l [текст]` — сердечко\n"
+                "`.f [текст]` — печатная машинка"
             )
             return
 
@@ -179,9 +172,8 @@ async def handle_business_message(message: Message, bot: Bot):
             for i in range(1, count + 1):
                 try:
                     await message.answer(spam_text)
-                    await asyncio.sleep(0.15) # Пауза чтобы не забанили
+                    await asyncio.sleep(0.15)
                     
-                    # Обновляем прогресс-бар каждые 10% или на последнем
                     if i % max(1, count // 10) == 0 or i == count:
                         percent = int((i / count) * 100)
                         filled = int(bar_length * i / count)
@@ -194,7 +186,6 @@ async def handle_business_message(message: Message, bot: Bot):
                     logging.error(f"Ошибка спама: {e}")
                     break
             
-            # Удаляем сообщение-статус после завершения
             try:
                 await status_msg.delete()
             except Exception:
@@ -213,6 +204,30 @@ async def handle_business_message(message: Message, bot: Bot):
                 logging.error(f"Ошибка отправки сердца: {e}")
             return
 
+        # --- .f [текст] (эффект печатной машинки) ---
+        elif text_lower.startswith(".f "):
+            target_text = text[3:].strip()
+            if not target_text:
+                await message.answer("❌ Формат: `.f Привет`")
+                return
+            
+            # Отправляем пустое сообщение
+            try:
+                status_msg = await message.answer("|")
+                current_text = ""
+                # Проходимся по каждой букве
+                for char in target_text:
+                    current_text += char
+                    # Показываем текст + курсор "|"
+                    await status_msg.edit_text(f"{current_text}|")
+                    await asyncio.sleep(0.3) # Скорость печати (0.3 сек на букву)
+                
+                # В конце убираем курсор
+                await status_msg.edit_text(current_text)
+            except Exception as e:
+                logging.error(f"Ошибка при печати: {e}")
+            return
+
     # === 2. Режим мута (удаление сообщений других) ===
     if muted_chats.get(chat_id, False) and user_id != owner_id:
         try:
@@ -227,7 +242,6 @@ async def handle_business_message(message: Message, bot: Bot):
 # --- Слежка за изменёнными сообщениями ---
 @router.edited_business_message()
 async def handle_edited_business_message(message: Message, bot: Bot):
-    """Срабатывает, когда сообщение в бизнес-чате было изменено."""
     if not message.business_connection_id:
         return
 
@@ -240,7 +254,6 @@ async def handle_edited_business_message(message: Message, bot: Bot):
     user_name = tracked["user_name"]
 
     try:
-        # Отправляем уведомление в тот же чат
         await bot.send_message(
             chat_id=message.chat.id,
             text=(
@@ -254,21 +267,11 @@ async def handle_edited_business_message(message: Message, bot: Bot):
     except Exception as e:
         logging.error(f"Не удалось отправить уведомление об изменении: {e}")
 
-    # Обновляем сохранённый текст
     tracked_messages[message.business_connection_id][message.message_id]["text"] = new_text
 
 # --- Слежка за удалёнными сообщениями ---
-# В Telegram Bot API нет события "сообщение удалено", но есть событие
-# "удаление сообщений" для бизнес-чатов через business_message, если бот имеет права.
-# Telegram присылает специальное обновление, но в aiogram 3.x для бизнес-сообщений
-# используется отдельный апдейт. Используем raw-обработчик.
-from aiogram.types import Update
-from aiogram import BaseMiddleware
-from aiogram.types import BusinessMessagesDeleted
-
-@router.business_message_deleted()
+@router.deleted_business_messages()
 async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: Bot):
-    """Срабатывает, когда в бизнес-чате удаляется сообщение."""
     if not event.business_connection_id:
         return
 
