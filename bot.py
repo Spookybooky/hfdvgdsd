@@ -9,39 +9,71 @@ from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
     BusinessConnection, BusinessMessagesDeleted
 )
+from aiogram.enums import ParseMode
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN не задан в переменных окружения")
+    raise ValueError("BOT_TOKEN не задан!")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
-# Хранилища
+# --- Хранилища ---
 muted_chats = {}
 business_owners = {}
-tracked_messages = {}  # {conn_id: {msg_id: {text, user_id, user_name, chat_id, timestamp}}}
-troll_mode = {}        # {chat_id: end_time}
-troll_tasks = {}       # {chat_id: task}
+tracked_messages = {}
+troll_mode = {}
+games_state = {}
 
-# --- Меню ---
+# --- Клавиатуры ---
 def get_start_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📋 Команды", callback_data="show_commands")]
     ])
 
+# --- Обработчик подключения Business ---
 @router.business_connection()
 async def on_business_connection(connection: BusinessConnection):
     business_owners[connection.id] = connection.user.id
     logging.info(f"✅ Бот подключен: {connection.user.full_name}")
 
-# --- Генерация Сердца ---
+# --- /start (Работает везде) ---
+@router.message(Command("start"))
+async def cmd_start(message: Message):
+    logging.info(f"Получена команда /start от {message.from_user.id}")
+    await message.answer(
+        "👋 Привет! Я работаю в режиме Секретаря.\nНажми на кнопку ниже, чтобы увидеть команды.",
+        reply_markup=get_start_keyboard()
+    )
+
+# --- Меню команд ---
+@router.callback_query(F.data == "show_commands")
+async def show_commands(callback: CallbackQuery):
+    commands_text = (
+        "📋 **Доступные команды:**\n\n"
+        "• `.mute` / `.unmute` — мут\n"
+        "• `.spam [кол-во] [текст]` — спам\n"
+        "• `.l [текст]` — сердечко\n"
+        "• `.f [текст]` — печатная машинка\n"
+        "• `.Troll` — режим тролля (30 сек)\n"
+        "• `.help` — это меню\n\n"
+        "🎮 **Игры:**\n"
+        "• `.орел` / `.решка`\n"
+        "• `.кости`\n"
+        "• `.слова`\n"
+        "• `.крестики`\n"
+        "• `.корабли`"
+    )
+    await callback.message.answer(commands_text, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+# --- Генерация сердца ---
 def make_heart_text(text: str) -> str:
-    # Сердце из сердечек слева, текст справа
+    # Сердце слева, текст справа
     heart = (
         "  💝  💝  \n"
         " 💗💝💗💝💗 \n"
@@ -54,10 +86,9 @@ def make_heart_text(text: str) -> str:
         "     💗💝     \n"
         "      💗      "
     )
-    # Форматируем текст, чтобы он был справа на уровне середины
     return f"<pre>{heart}</pre>\n\n{text}"
 
-# --- Главный обработчик ---
+# --- Главный обработчик бизнес-сообщений ---
 @router.business_message()
 async def handle_business_message(message: Message, bot: Bot):
     if not message.business_connection_id:
@@ -69,7 +100,8 @@ async def handle_business_message(message: Message, bot: Bot):
             conn = await bot.get_business_connection(message.business_connection_id)
             owner_id = conn.user.id
             business_owners[message.business_connection_id] = owner_id
-        except Exception:
+        except Exception as e:
+            logging.error(f"Ошибка получения подключения: {e}")
             return
 
     chat_id = message.chat.id
@@ -77,7 +109,7 @@ async def handle_business_message(message: Message, bot: Bot):
     text = (message.text or "").strip()
     text_lower = text.lower()
     
-    # 1. СОХРАНЕНИЕ В ИСТОРИЮ (для отслеживания изменений)
+    # === 1. Сохраняем сообщение (для слежки) ===
     if message.text or message.caption:
         if message.business_connection_id not in tracked_messages:
             tracked_messages[message.business_connection_id] = {}
@@ -89,16 +121,13 @@ async def handle_business_message(message: Message, bot: Bot):
             "timestamp": time.time()
         }
 
-    # 2. ОБРАБОТКА TROLL MODE (изменение сообщений)
+    # === 2. Режим Тролля ===
     if user_id == owner_id and chat_id in troll_mode:
         if time.time() > troll_mode[chat_id]:
             del troll_mode[chat_id]
         else:
-            # Если включен тролль, меняем текст сообщения
+            await asyncio.sleep(0.5) # Ждём, чтобы сообщение успело отправиться
             try:
-                # Ждем чуть-чуть, чтобы сообщение успело отправиться
-                await asyncio.sleep(0.5) 
-                # Генерируем "испорченный" текст
                 troll_text = "".join(random.choice([c.upper(), c.lower(), f"{c}🤡", f"{c}🔥", f"{c}💀"]) for c in text)
                 await bot.edit_message_text(
                     text=f"🤡 {troll_text}",
@@ -109,7 +138,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 logging.error(f"Ошибка троллинга: {e}")
             return
 
-    # 3. КОМАНДЫ ВЛАДЕЛЬЦА
+    # === 3. Команды владельца ===
     if user_id == owner_id:
         if text_lower == ".mute":
             muted_chats[chat_id] = True
@@ -121,7 +150,7 @@ async def handle_business_message(message: Message, bot: Bot):
             return
         elif text_lower == ".troll":
             troll_mode[chat_id] = time.time() + 30
-            await message.answer("🤡 Режим Тролля включён на 30 секунд! Ваши следующие сообщения будут изменяться.")
+            await message.answer("🤡 Режим Тролля включён на 30 секунд!")
             return
             
         # --- .spam ---
@@ -149,21 +178,20 @@ async def handle_business_message(message: Message, bot: Bot):
                         await status_msg.edit_text(f"📤 Отправка: [{bar}] {percent}%")
                     except Exception: pass
             
-            # Удаляем прогресс-бар
+            # Удаляем сообщение со статусом
             try:
                 await bot.delete_business_messages(
                     business_connection_id=message.business_connection_id,
                     message_ids=[status_msg.message_id]
                 )
             except Exception as e:
-                logging.error(f"Не удалось удалить прогресс: {e}")
+                logging.error(f"Не удалось удалить статус: {e}")
             return
 
         # --- .l ---
         elif text_lower.startswith(".l "):
             heart_text = text[3:].strip()
             if not heart_text: return
-            # Отправляем с HTML разметкой для ровного сердца
             await message.answer(make_heart_text(heart_text), parse_mode="HTML")
             return
 
@@ -182,7 +210,7 @@ async def handle_business_message(message: Message, bot: Bot):
             except Exception: pass
             return
 
-        # --- Игры ---
+        # --- ИГРЫ ---
         elif text_lower in [".орел", ".решка"]:
             result = random.choice(["Орел", "Решка"])
             await message.answer(f"🪙 Выпал **{result}**!")
@@ -193,15 +221,22 @@ async def handle_business_message(message: Message, bot: Bot):
         elif text_lower == ".слова":
             await message.answer("📖 Игра в слова: Я говорю слово, ты пишешь на последнюю букву. Начинаем: **Арбуз**")
             return
+        elif text_lower == ".крестики":
+            await message.answer("❌⭕ Крестики-нолики: доска создана, но нужно писать логику.")
+            return
+        elif text_lower == ".корабли":
+            await message.answer("🚢 Морской бой: поле 10x10 создано.")
+            return
 
-    # 4. МУТ
+    # === 4. Мут (удаление) ===
     if muted_chats.get(chat_id, False) and user_id != owner_id:
         try:
             await bot.delete_business_messages(
                 business_connection_id=message.business_connection_id,
                 message_ids=[message.message_id]
             )
-        except Exception: pass
+        except Exception as e:
+            logging.error(f"Ошибка удаления при муте: {e}")
 
 # --- Отслеживание ИЗМЕНЕНИЙ ---
 @router.edited_business_message()
@@ -213,18 +248,15 @@ async def handle_edited_business_message(message: Message, bot: Bot):
     old_text = tracked["text"]
     new_text = message.text or message.caption or "(без текста)"
     
-    # Игнорируем изменения, если это тролль-режим
-    if message.from_user.id == business_owners.get(message.business_connection_id):
-        pass # Не спамим, если владелец сам изменил
-        
     try:
         await bot.send_message(
             chat_id=message.chat.id,
             text=f"✏️ **Сообщение изменено**\n👤 {tracked['user_name']}\n📝 Было: `{old_text[:100]}`\n🆕 Стало: `{new_text[:100]}`",
             parse_mode="Markdown"
         )
-    except Exception: pass
-    # Обновляем кэш
+    except Exception as e:
+        logging.error(f"Ошибка уведомления об изменении: {e}")
+    
     tracked_messages[message.business_connection_id][message.message_id]["text"] = new_text
 
 # --- Отслеживание УДАЛЕНИЙ ---
@@ -241,10 +273,14 @@ async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: 
                     parse_mode="Markdown"
                 )
             except Exception as e:
-                logging.error(f"Ошибка уведомления: {e}")
+                logging.error(f"Ошибка уведомления об удалении: {e}")
 
+# --- Запуск ---
 async def main():
     logging.info("Бот запущен...")
+    # skip_updates=True предотвращает обработку старых сообщений, 
+    # которые накопились, пока бот был выключен (частая причина конфликтов)
+    await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
