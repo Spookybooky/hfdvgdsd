@@ -24,15 +24,16 @@ dp.include_router(router)
 # --- Хранилища ---
 muted_chats = {}
 business_owners = {}
-tracked_messages = {}  # {conn_id: {msg_id: {text, user_id, user_name, chat_id, timestamp}}}
+tracked_messages = {}  # {conn_id: {msg_id: {text, user_id, user_name, chat_id, chat_title, timestamp}}}
 troll_mode = {}
 games_state = {}
-word_games = {}  # {chat_id: {"last_word": str, "used": set}}
+word_games = {}  # {chat_id: {"last_word": str, "used": set, "turn_user_id": int | None, "owner_id": int}}
 
 WORDS_LIST = [
     "арбуз", "зебра", "апельсин", "носорог", "город", "дом", "море", "енот",
     "тигр", "ракета", "ананас", "слон", "ночь", "часы", "сыр", "рыба",
-    "акула", "автобус", "самолет", "телефон", "ноутбук", "космос", "солнце"
+    "акула", "автобус", "самолет", "телефон", "ноутбук", "космос", "солнце",
+    "экран", "нож", "жираф", "флаг", "гора", "аист", "торт", "танец", "цирк"
 ]
 
 
@@ -77,13 +78,14 @@ async def safe_delete_business_msg(bot: Bot, conn_id: str, msg_id: int) -> bool:
 
 
 def make_heart_text(text: str) -> str:
+    # Белые квадраты имеют ту же ширину, что и красные сердечки, поэтому форма не съезжает влево
     heart = (
-        "  ❤️❤️   ❤️❤️\n"
+        "⬜❤️❤️⬜❤️❤️⬜\n"
         "❤️❤️❤️❤️❤️❤️❤️\n"
         "❤️❤️❤️❤️❤️❤️❤️\n"
-        " ❤️❤️❤️❤️❤️\n"
-        "  ❤️❤️❤️\n"
-        "   ❤️"
+        "⬜❤️❤️❤️❤️❤️⬜\n"
+        "⬜⬜❤️❤️❤️⬜⬜\n"
+        "⬜⬜⬜❤️⬜⬜⬜"
     )
     return f"{heart}\n\n{text}"
 
@@ -91,18 +93,18 @@ def make_heart_text(text: str) -> str:
 def get_commands_text() -> str:
     return (
         "📋 Доступные команды:\n\n"
-        "• .mute / .unmute — автоудаление сообщений бота в чате\n"
-        "• .spam [кол-во] [текст] — спам (до 50)\n"
-        "• .l [текст] — красивое сердечко с текстом\n"
+        "• .mute / .unmute — автоудаление сообщений в чате\n"
+        "• .spam [кол-во] [текст] — быстрый спам (до 50)\n"
+        "• .l [текст] — ровное сердечко с текстом\n"
         "• .f [текст] — эффект печатной машинки\n"
-        "• .troll — режим тролля (30 сек)\n"
+        "• .troll — режим тролля (30 сек: многократно уродует твои сообщения)\n"
         "• .help — это меню\n\n"
-        "🎮 Игры:\n"
+        "🎮 Игры (строго по очереди с собеседником):\n"
         "• .or — орёл или решка\n"
         "• .b — кости\n"
         "• .w — игра в слова (стоп — .w stop)\n"
         "• .x — крестики-нолики\n"
-        "• .s — морской бой (угадай корабль)"
+        "• .s — морской бой"
     )
 
 
@@ -110,6 +112,43 @@ def get_start_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📋 Команды", callback_data="show_commands")]
     ])
+
+
+# --- Эффект тролля: многократное редактирование сообщения ---
+async def troll_edit_loop(bot: Bot, conn_id: str, chat_id: int, msg_id: int, original_text: str):
+    glitch_emojis = ["🤡", "💀", "🔥", "👹", "🤪", "💩", "👾", "⚡"]
+    zalgo_marks = ["̷", "̸", "̶", "̴", "̵"]
+
+    def distort(s: str, level: int) -> str:
+        out = []
+        for ch in s:
+            if ch == " ":
+                out.append(random.choice([" ", "  ", f" {random.choice(glitch_emojis)} "]))
+                continue
+            c = ch.upper() if random.random() < 0.5 else ch.lower()
+            if level >= 2 and random.random() < 0.45:
+                c += random.choice(zalgo_marks)
+            if level >= 3 and random.random() < 0.25:
+                c += random.choice(glitch_emojis)
+            out.append(c)
+        prefix = random.choice(glitch_emojis)
+        suffix = random.choice(glitch_emojis)
+        return f"{prefix} {''.join(out)} {suffix}"
+
+    # 6 быстрых циклов искажения одного и того же сообщения без удаления
+    for step in range(1, 7):
+        await asyncio.sleep(0.45)
+        try:
+            new_body = distort(original_text, level=min(step, 3))
+            await bot.edit_message_text(
+                business_connection_id=conn_id,
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=new_body[:4000]
+            )
+        except Exception as e:
+            logging.warning(f"Ошибка edit_message_text в режиме тролля (шаг {step}): {e}")
+            break
 
 
 # --- Подключение бизнес-аккаунта ---
@@ -170,7 +209,6 @@ def check_ttt_winner(board: list[str]) -> str | None:
 
 
 def build_battleship_keyboard(hits: set[int], misses: set[int]) -> InlineKeyboardMarkup:
-    # Поле 5x5 (25 клеток) для компактного и удобного отображения в Telegram
     rows = []
     for r in range(5):
         row = []
@@ -238,46 +276,42 @@ async def handle_business_message(message: Message, bot: Bot):
             "timestamp": time.time()
         }
 
-    # 2. Режим тролля
+    # 2. Режим тролля (НЕ удаляет сообщение, а многократно изменяет его прямо в чате)
     if user_id == owner_id and chat_id in troll_mode:
         if time.time() > troll_mode[chat_id]:
             del troll_mode[chat_id]
         elif text and not text_lower.startswith("."):
-            await safe_delete_business_msg(bot, conn_id, message.message_id)
-            troll_text = "".join(
-                random.choice([c.upper(), c.lower(), f"{c}🤡", f"{c}🔥", f"{c}💀"])
-                for c in text
+            asyncio.create_task(
+                troll_edit_loop(bot, conn_id, chat_id, message.message_id, text)
             )
-            await message.answer(f"🤡 {troll_text}")
             return
 
-    # 3. Активная игра в слова в этом чате
+    # 3. Активная игра в слова в этом чате (строго по очереди: владелец <-> собеседник)
     if chat_id in word_games and text and not text_lower.startswith("."):
         game = word_games[chat_id]
+        # Проверяем, чья сейчас очередь
+        if game["turn"] == "owner" and user_id != game["owner_id"]:
+            return
+        if game["turn"] == "opponent" and user_id == game["owner_id"]:
+            await message.answer("⏳ Сейчас ход собеседника! Подожди его слово.")
+            return
+
         expected_letter = get_next_letter(game["last_word"])
         candidate = text_lower.split()[0].strip(".,!?")
         if candidate.startswith(expected_letter) and candidate not in game["used"]:
             game["used"].add(candidate)
-            next_char = get_next_letter(candidate)
-            bot_word = next(
-                (w for w in random.sample(WORDS_LIST, len(WORDS_LIST))
-                 if w.startswith(next_char) and w not in game["used"]),
-                None
+            game["last_word"] = candidate
+            game["turn"] = "opponent" if user_id == game["owner_id"] else "owner"
+            next_char = get_next_letter(candidate).upper()
+            who_next = "собеседника" if game["turn"] == "opponent" else "владельца"
+            await message.answer(
+                f"✅ Слово <b>{candidate.capitalize()}</b> принято!\n"
+                f"Теперь ход <b>{who_next}</b> на букву «<b>{next_char}</b>».",
+                parse_mode="HTML"
             )
-            if bot_word:
-                game["used"].add(bot_word)
-                game["last_word"] = bot_word
-                await message.answer(
-                    f"✅ Принято: <b>{candidate.capitalize()}</b>\n"
-                    f"Мой ход: <b>{bot_word.capitalize()}</b> (тебе на «{get_next_letter(bot_word).upper()}»)",
-                    parse_mode="HTML"
-                )
-            else:
-                del word_games[chat_id]
-                await message.answer(f"🏆 Я не знаю слов на «{next_char.upper()}»! Ты победил!")
         else:
             await message.answer(
-                f"❌ Нужно новое слово на букву «<b>{expected_letter.upper()}</b>» (или напиши <code>.w stop</code>).",
+                f"❌ Нужно новое слово на букву «<b>{expected_letter.upper()}</b>» (остановить: <code>.w stop</code>).",
                 parse_mode="HTML"
             )
         return
@@ -300,7 +334,7 @@ async def handle_business_message(message: Message, bot: Bot):
 
         elif text_lower == ".troll":
             troll_mode[chat_id] = time.time() + 30
-            await message.answer("🤡 Режим Тролля включён на 30 секунд!")
+            await message.answer("🤡 Режим Тролля включён на 30 секунд! Твои сообщения будут меняться прямо на глазах.")
             return
 
         elif text_lower.startswith(".spam "):
@@ -315,20 +349,15 @@ async def handle_business_message(message: Message, bot: Bot):
                 await message.answer("❌ Количество должно быть числом.")
                 return
 
-            status_msg = await message.answer("📤 Отправка: [░░░░░░░░░░] 0%")
-            for i in range(1, count + 1):
-                await message.answer(spam_text)
-                await asyncio.sleep(0.2)
-                if i % max(1, count // 10) == 0 or i == count:
-                    percent = int((i / count) * 100)
-                    filled = int(10 * i / count)
-                    bar = "█" * filled + "░" * (10 - filled)
-                    try:
-                        await status_msg.edit_text(f"📤 Отправка: [{bar}] {percent}%")
-                    except Exception:
-                        pass
-
-            await safe_delete_business_msg(bot, conn_id, status_msg.message_id)
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            # Отправляем без лишнего прогресс-бара и с минимальной задержкой для максимальной скорости
+            for _ in range(count):
+                try:
+                    await message.answer(spam_text)
+                    await asyncio.sleep(0.03)
+                except Exception as e:
+                    logging.warning(f"Пауза при спаме из-за лимита Telegram: {e}")
+                    await asyncio.sleep(1.0)
             return
 
         elif text_lower.startswith(".l "):
@@ -350,30 +379,44 @@ async def handle_business_message(message: Message, bot: Bot):
                 for char in target_text:
                     current_text += char
                     await status_msg.edit_text(f"{current_text}|")
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.15)
                 await status_msg.edit_text(current_text)
             except Exception:
                 pass
             return
 
-        # --- ИГРЫ ---
+        # --- ИГРЫ (строго против собеседника) ---
         elif text_lower == ".or":
-            games_state[chat_id] = {"game": "or", "p1": None, "p2": None}
+            games_state[chat_id] = {
+                "game": "or",
+                "owner_id": owner_id,
+                "opponent_id": None,
+                "p1": None,
+                "p2": None,
+                "turn": "owner"
+            }
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="Игрок 1: Орёл", callback_data="or_p1_heads"),
-                    InlineKeyboardButton(text="Игрок 1: Решка", callback_data="or_p1_tails")
+                    InlineKeyboardButton(text="🦅 Орёл", callback_data="or_p1_heads"),
+                    InlineKeyboardButton(text="🪙 Решка", callback_data="or_p1_tails")
                 ]
             ])
-            await message.answer("🪙 Игра «Орёл или Решка»!\nИгрок 1, выбирай:", reply_markup=kb)
+            await message.answer("🪙 Игра «Орёл или Решка»!\nХод владельца — выбирай сторону:", reply_markup=kb)
             return
 
         elif text_lower == ".b":
-            games_state[chat_id] = {"game": "b", "p1": None, "p2": None}
+            games_state[chat_id] = {
+                "game": "b",
+                "owner_id": owner_id,
+                "opponent_id": None,
+                "p1": None,
+                "p2": None,
+                "turn": "owner"
+            }
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🎲 Игрок 1: Бросить кубик", callback_data="b_p1")]
+                [InlineKeyboardButton(text="🎲 Бросить кубик (Владелец)", callback_data="b_p1")]
             ])
-            await message.answer("🎲 Игра в Кости!\nИгрок 1, бросай:", reply_markup=kb)
+            await message.answer("🎲 Игра в Кости!\nХод владельца — бросай кубик:", reply_markup=kb)
             return
 
         elif text_lower == ".w stop":
@@ -384,21 +427,33 @@ async def handle_business_message(message: Message, bot: Bot):
 
         elif text_lower == ".w":
             start_word = random.choice(WORDS_LIST)
-            word_games[chat_id] = {"last_word": start_word, "used": {start_word}}
+            word_games[chat_id] = {
+                "last_word": start_word,
+                "used": {start_word},
+                "owner_id": owner_id,
+                "turn": "opponent"
+            }
             next_char = get_next_letter(start_word).upper()
             await message.answer(
                 f"🔤 Игра в Слова началась!\n"
-                f"Моё слово: <b>{start_word.capitalize()}</b>\n"
-                f"Тебе на букву «<b>{next_char}</b>» (остановить: <code>.w stop</code>)",
+                f"Стартовое слово: <b>{start_word.capitalize()}</b>\n"
+                f"Первым ходит <b>собеседник</b> на букву «<b>{next_char}</b>» (стоп: <code>.w stop</code>)",
                 parse_mode="HTML"
             )
             return
 
         elif text_lower == ".x":
             board = [" "] * 9
-            games_state[chat_id] = {"game": "ttt", "board": board, "turn": "❌"}
+            games_state[chat_id] = {
+                "game": "ttt",
+                "board": board,
+                "owner_id": owner_id,
+                "opponent_id": None,
+                "turn_role": "owner",  # "owner" (❌) -> "opponent" (⭕)
+                "turn_symbol": "❌"
+            }
             await message.answer(
-                "❌⭕ Крестики-нолики!\nХод: ❌",
+                "❌⭕ Крестики-нолики!\nХод владельца (❌):",
                 reply_markup=build_ttt_keyboard(board)
             )
             return
@@ -410,17 +465,45 @@ async def handle_business_message(message: Message, bot: Bot):
                 "ships": ships,
                 "hits": set(),
                 "misses": set(),
-                "shots": 12
+                "shots": 14,
+                "owner_id": owner_id,
+                "opponent_id": None,
+                "turn_role": "owner",
+                "scores": {"owner": 0, "opponent": 0}
             }
             await message.answer(
-                "🚢 Морской бой (поле 5×5)!\nСпрятано 5 однопалубных кораблей. У тебя 12 выстрелов:",
-                reply_markup=build_battleship_keyboard(set(), set())
+                "🚢 Морской бой (поле 5×5, спрятано 5 кораблей)!\n"
+                "Стреляете по очереди! Сейчас ход <b>владельца</b>:",
+                reply_markup=build_battleship_keyboard(set(), set()),
+                parse_mode="HTML"
             )
             return
 
-    # 5. Мут (в Business API бот может удалять только свои сообщения, но попытку оставляем безопасной)
+    # 5. Мут
     if muted_chats.get(chat_id, False) and user_id != owner_id:
         await safe_delete_business_msg(bot, conn_id, message.message_id)
+
+
+# --- Проверка прав на ход (не даёт владельцу ходить за собеседника) ---
+def can_player_act(state: dict, clicker_id: int) -> tuple[bool, str]:
+    owner_id = state["owner_id"]
+    turn_role = state.get("turn_role") or state.get("turn")
+
+    if turn_role == "owner":
+        if clicker_id != owner_id:
+            return False, "⏳ Сейчас очередь владельца чата!"
+        return True, ""
+
+    # turn_role == "opponent"
+    if clicker_id == owner_id:
+        return False, "⏳ Сейчас очередь собеседника! Нельзя ходить за него."
+
+    if state.get("opponent_id") is None:
+        state["opponent_id"] = clicker_id
+    elif clicker_id != state["opponent_id"]:
+        return False, "🚫 В этой партии уже участвует другой игрок."
+
+    return True, ""
 
 
 # --- Инлайн-кнопки игр ---
@@ -434,6 +517,7 @@ async def handle_business_message(message: Message, bot: Bot):
 )
 async def handle_game_callbacks(callback: CallbackQuery):
     chat_id = callback.message.chat.id
+    clicker_id = callback.from_user.id
     data = callback.data
     state = games_state.get(chat_id)
 
@@ -441,20 +525,27 @@ async def handle_game_callbacks(callback: CallbackQuery):
         await callback.answer("Игра не найдена или уже завершена.", show_alert=True)
         return
 
+    allowed, err_msg = can_player_act(state, clicker_id)
+    if not allowed:
+        await callback.answer(err_msg, show_alert=True)
+        return
+
     # --- Орёл или решка ---
     if state["game"] == "or":
         names = {"heads": "Орёл", "tails": "Решка"}
         if data.startswith("or_p1_"):
             state["p1"] = data.split("_")[2]
+            state["turn"] = "opponent"
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="Игрок 2: Орёл", callback_data="or_p2_heads"),
-                    InlineKeyboardButton(text="Игрок 2: Решка", callback_data="or_p2_tails")
+                    InlineKeyboardButton(text="🦅 Орёл", callback_data="or_p2_heads"),
+                    InlineKeyboardButton(text="🪙 Решка", callback_data="or_p2_tails")
                 ]
             ])
             await callback.message.edit_text(
-                f"Игрок 1 выбрал: {names[state['p1']]}\nИгрок 2, выбирай:",
-                reply_markup=kb
+                f"Владелец выбрал: <b>{names[state['p1']]}</b>\nТеперь очередь <b>собеседника</b>:",
+                reply_markup=kb,
+                parse_mode="HTML"
             )
             await callback.answer()
 
@@ -467,16 +558,16 @@ async def handle_game_callbacks(callback: CallbackQuery):
             if p1_win and p2_win:
                 winner = "Ничья (оба угадали)!"
             elif p1_win:
-                winner = "Победил Игрок 1!"
+                winner = "Победил владелец!"
             elif p2_win:
-                winner = "Победил Игрок 2!"
+                winner = "Победил собеседник!"
             else:
                 winner = "Никто не угадал!"
 
             await callback.message.edit_text(
                 f"🪙 Монетка брошена: <b>{names[result]}</b>\n"
-                f"Игрок 1: {names[state['p1']]}\n"
-                f"Игрок 2: {names[state['p2']]}\n"
+                f"Владелец: {names[state['p1']]}\n"
+                f"Собеседник: {names[state['p2']]}\n"
                 f"Результат: <b>{winner}</b>",
                 parse_mode="HTML"
             )
@@ -487,11 +578,12 @@ async def handle_game_callbacks(callback: CallbackQuery):
     elif state["game"] == "b":
         if data == "b_p1":
             state["p1"] = random.randint(1, 6)
+            state["turn"] = "opponent"
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🎲 Игрок 2: Бросить кубик", callback_data="b_p2")]
+                [InlineKeyboardButton(text="🎲 Бросить кубик (Собеседник)", callback_data="b_p2")]
             ])
             await callback.message.edit_text(
-                f"Игрок 1 выбросил: <b>{state['p1']}</b>\nИгрок 2, бросай:",
+                f"Владелец выбросил: <b>{state['p1']}</b>\nТеперь очередь <b>собеседника</b>:",
                 reply_markup=kb,
                 parse_mode="HTML"
             )
@@ -500,15 +592,15 @@ async def handle_game_callbacks(callback: CallbackQuery):
         elif data == "b_p2":
             state["p2"] = random.randint(1, 6)
             if state["p1"] > state["p2"]:
-                winner = "Победил Игрок 1!"
+                winner = "Победил владелец!"
             elif state["p2"] > state["p1"]:
-                winner = "Победил Игрок 2!"
+                winner = "Победил собеседник!"
             else:
                 winner = "Ничья!"
 
             await callback.message.edit_text(
-                f"🎲 Игрок 1: <b>{state['p1']}</b>\n"
-                f"🎲 Игрок 2: <b>{state['p2']}</b>\n"
+                f"🎲 Владелец: <b>{state['p1']}</b>\n"
+                f"🎲 Собеседник: <b>{state['p2']}</b>\n"
                 f"Результат: <b>{winner}</b>",
                 parse_mode="HTML"
             )
@@ -523,7 +615,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
             await callback.answer("Клетка уже занята!")
             return
 
-        board[idx] = state["turn"]
+        board[idx] = state["turn_symbol"]
         winner = check_ttt_winner(board)
         if winner == "draw":
             await callback.message.edit_text(
@@ -533,17 +625,27 @@ async def handle_game_callbacks(callback: CallbackQuery):
             )
             del games_state[chat_id]
         elif winner:
+            win_name = "Владелец (❌)" if winner == "❌" else "Собеседник (⭕)"
             await callback.message.edit_text(
-                f"❌⭕ Крестики-нолики — <b>Победили {winner}!</b>",
+                f"❌⭕ Крестики-нолики — <b>Победил {win_name}!</b>",
                 reply_markup=build_ttt_keyboard(board),
                 parse_mode="HTML"
             )
             del games_state[chat_id]
         else:
-            state["turn"] = "⭕" if state["turn"] == "❌" else "❌"
+            if state["turn_role"] == "owner":
+                state["turn_role"] = "opponent"
+                state["turn_symbol"] = "⭕"
+                next_label = "Собеседник (⭕)"
+            else:
+                state["turn_role"] = "owner"
+                state["turn_symbol"] = "❌"
+                next_label = "Владелец (❌)"
+
             await callback.message.edit_text(
-                f"❌⭕ Крестики-нолики!\nХод: {state['turn']}",
-                reply_markup=build_ttt_keyboard(board)
+                f"❌⭕ Крестики-нолики!\nХод: <b>{next_label}</b>",
+                reply_markup=build_ttt_keyboard(board),
+                parse_mode="HTML"
             )
         await callback.answer()
 
@@ -554,33 +656,45 @@ async def handle_game_callbacks(callback: CallbackQuery):
             await callback.answer("Сюда уже стреляли!")
             return
 
+        shooter_role = state["turn_role"]
         state["shots"] -= 1
         if idx in state["ships"]:
             state["hits"].add(idx)
+            state["scores"][shooter_role] += 1
             msg = "💥 Попадание!"
         else:
             state["misses"].add(idx)
             msg = "💦 Мимо!"
 
         left_ships = len(state["ships"] - state["hits"])
-        if left_ships == 0:
+        s_own = state["scores"]["owner"]
+        s_opp = state["scores"]["opponent"]
+
+        if left_ships == 0 or state["shots"] <= 0:
+            if s_own > s_opp:
+                res = "Победил владелец!"
+            elif s_opp > s_own:
+                res = "Победил собеседник!"
+            else:
+                res = "Ничья!"
+
             await callback.message.edit_text(
-                "🏆 <b>Победа!</b> Все корабли потоплены!",
-                reply_markup=build_battleship_keyboard(state["hits"], state["misses"]),
-                parse_mode="HTML"
-            )
-            del games_state[chat_id]
-        elif state["shots"] <= 0:
-            await callback.message.edit_text(
-                f"💀 <b>Выстрелы закончились!</b> Осталось кораблей: {left_ships}",
+                f"🏁 <b>Игра окончена! {res}</b>\n"
+                f"Счёт — Владелец: {s_own} | Собеседник: {s_opp}",
                 reply_markup=build_battleship_keyboard(state["hits"] | state["ships"], state["misses"]),
                 parse_mode="HTML"
             )
             del games_state[chat_id]
         else:
+            state["turn_role"] = "opponent" if shooter_role == "owner" else "owner"
+            next_who = "собеседника" if state["turn_role"] == "opponent" else "владельца"
             await callback.message.edit_text(
-                f"🚢 Морской бой! {msg}\nОсталось кораблей: {left_ships} | Выстрелов: {state['shots']}",
-                reply_markup=build_battleship_keyboard(state["hits"], state["misses"])
+                f"🚢 Морской бой! {msg}\n"
+                f"Счёт — Владелец: {s_own} | Собеседник: {s_opp}\n"
+                f"Осталось кораблей: {left_ships} | Выстрелов: {state['shots']}\n"
+                f"Сейчас ход <b>{next_who}</b>:",
+                reply_markup=build_battleship_keyboard(state["hits"], state["misses"]),
+                parse_mode="HTML"
             )
         await callback.answer()
 
