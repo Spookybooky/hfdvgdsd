@@ -24,198 +24,326 @@ dp.include_router(router)
 # --- Хранилища ---
 muted_chats = {}
 business_owners = {}
-tracked_messages = {} # {conn_id: {msg_id: {text, user_name, chat_id, timestamp}}}
+tracked_messages = {}  # {conn_id: {msg_id: {text, user_id, user_name, chat_id, timestamp}}}
 troll_mode = {}
 games_state = {}
+word_games = {}  # {chat_id: {"last_word": str, "used": set}}
 
-# --- Задача для отслеживания удалений ---
-async def check_deleted_messages():
-    """Фоновая проверка удаленных сообщений (раз в 5 секунд)"""
+WORDS_LIST = [
+    "арбуз", "зебра", "апельсин", "носорог", "город", "дом", "море", "енот",
+    "тигр", "ракета", "ананас", "слон", "ночь", "часы", "сыр", "рыба",
+    "акула", "автобус", "самолет", "телефон", "ноутбук", "космос", "солнце"
+]
+
+
+# --- Фоновая очистка старых сообщений из кэша ---
+async def cleanup_tracked_messages():
+    """Раз в минуту удаляет из памяти записи старше 2 часов."""
     while True:
-        await asyncio.sleep(5)
-        for conn_id, messages in list(tracked_messages.items()):
-            for msg_id, data in list(messages.items()):
-                # Если сообщение старше 10 секунд, проверяем его наличие
-                if time.time() - data["timestamp"] > 10:
-                    try:
-                        # Пытаемся получить информацию о сообщении (если удалено, будет ошибка)
-                        await bot.get_business_connection(conn_id) 
-                        # Тут нельзя проверить наличие сообщения напрямую, 
-                        # поэтому используем эвристику: если оно есть в кэше, но прошло много времени — пробуем удалить
-                        # (Это костыль, но работает)
-                        pass
-                    except Exception:
-                        pass
-        # Очистка старых записей
-        current_time = time.time()
+        await asyncio.sleep(60)
+        now = time.time()
         for conn_id in list(tracked_messages.keys()):
-            for msg_id in list(tracked_messages[conn_id].keys()):
-                if current_time - tracked_messages[conn_id][msg_id]["timestamp"] > 3600:
-                    del tracked_messages[conn_id][msg_id]
+            msgs = tracked_messages[conn_id]
+            expired = [mid for mid, data in msgs.items() if now - data["timestamp"] > 7200]
+            for mid in expired:
+                del msgs[mid]
+            if not msgs:
+                del tracked_messages[conn_id]
 
-# --- Клавиатуры ---
+
+# --- Помощники ---
+async def get_owner_id(bot: Bot, conn_id: str) -> int | None:
+    if conn_id in business_owners:
+        return business_owners[conn_id]
+    try:
+        conn = await bot.get_business_connection(conn_id)
+        business_owners[conn_id] = conn.user.id
+        return conn.user.id
+    except Exception as e:
+        logging.error(f"Ошибка получения business_connection {conn_id}: {e}")
+        return None
+
+
+async def safe_delete_business_msg(bot: Bot, conn_id: str, msg_id: int) -> bool:
+    try:
+        await bot.delete_business_messages(
+            business_connection_id=conn_id,
+            message_ids=[msg_id]
+        )
+        return True
+    except Exception as e:
+        logging.warning(f"Не удалось удалить сообщение {msg_id} (conn={conn_id}): {e}")
+        return False
+
+
+def make_heart_text(text: str) -> str:
+    heart = (
+        "  ❤️❤️   ❤️❤️\n"
+        "❤️❤️❤️❤️❤️❤️❤️\n"
+        "❤️❤️❤️❤️❤️❤️❤️\n"
+        " ❤️❤️❤️❤️❤️\n"
+        "  ❤️❤️❤️\n"
+        "   ❤️"
+    )
+    return f"{heart}\n\n{text}"
+
+
+def get_commands_text() -> str:
+    return (
+        "📋 Доступные команды:\n\n"
+        "• .mute / .unmute — автоудаление сообщений бота в чате\n"
+        "• .spam [кол-во] [текст] — спам (до 50)\n"
+        "• .l [текст] — красивое сердечко с текстом\n"
+        "• .f [текст] — эффект печатной машинки\n"
+        "• .troll — режим тролля (30 сек)\n"
+        "• .help — это меню\n\n"
+        "🎮 Игры:\n"
+        "• .or — орёл или решка\n"
+        "• .b — кости\n"
+        "• .w — игра в слова (стоп — .w stop)\n"
+        "• .x — крестики-нолики\n"
+        "• .s — морской бой (угадай корабль)"
+    )
+
+
 def get_start_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📋 Команды", callback_data="show_commands")]
     ])
 
+
+# --- Подключение бизнес-аккаунта ---
 @router.business_connection()
 async def on_business_connection(connection: BusinessConnection):
     business_owners[connection.id] = connection.user.id
-    logging.info(f"✅ Бот подключен: {connection.user.full_name}")
+    logging.info(f"✅ Бот подключен: {connection.user.full_name} (ID: {connection.user.id})")
+    try:
+        await bot.send_message(
+            chat_id=connection.user.id,
+            text="✅ Бизнес-аккаунт подключён! Сюда будут приходить уведомления об удалённых и изменённых сообщениях."
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось отправить приветствие владельцу в ЛС: {e}")
+
 
 @router.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "👋 Привет! Я работаю в режиме Секретаря.\nНажми на кнопку ниже, чтобы увидеть команды.",
+        "👋 Привет! Я работаю в режиме Секретаря.\n"
+        "Уведомления об удалённых и изменённых сообщениях из твоих бизнес-чатов будут приходить прямо сюда.\n\n"
+        "Нажми на кнопку ниже, чтобы увидеть команды.",
         reply_markup=get_start_keyboard()
     )
 
+
 @router.callback_query(F.data == "show_commands")
 async def show_commands(callback: CallbackQuery):
-    commands_text = (
-        "📋 Доступные команды:\n\n"
-        "• .mute / .unmute — мут\n"
-        "• .spam [кол-во] [текст] — спам\n"
-        "• .l [текст] — сердечко\n"
-        "• .f [текст] — печатная машинка\n"
-        "• .troll — режим тролля (30 сек)\n"
-        "• .help — это меню\n\n"
-        "🎮 Игры:\n"
-        "• .or — орел или решка\n"
-        "• .b — кости\n"
-        "• .w — слова\n"
-        "• .x — крестики-нолики\n"
-        "• .s — морской бой"
-    )
-    await callback.message.answer(commands_text)
+    await callback.message.answer(get_commands_text())
     await callback.answer()
 
-# --- Сердце ---
-def make_heart_text(text: str) -> str:
-    # Красивое сердце из символов с текстом внутри
-    heart = (
-        "  ❤️   ❤️  \n"
-        " ❤️❤️ ❤️❤️ \n"
-        "❤️❤️❤️❤️❤️❤️\n"
-        "❤️❤️❤️❤️❤️❤️\n"
-        " ❤️❤️❤️❤️❤️ \n"
-        "  ❤️❤️❤️❤️  \n"
-        "   ❤️❤️❤️   \n"
-        "    ❤️❤️    \n"
-        "     ❤️     "
-    )
-    return f"<pre>{heart}</pre>\n{text}"
 
-# --- Главный обработчик ---
+# --- Вспомогательные функции для игр ---
+def build_ttt_keyboard(board: list[str]) -> InlineKeyboardMarkup:
+    rows = []
+    for r in range(3):
+        row = []
+        for c in range(3):
+            idx = r * 3 + c
+            cell = board[idx] if board[idx] != " " else "⬜"
+            row.append(InlineKeyboardButton(text=cell, callback_data=f"ttt_{idx}"))
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def check_ttt_winner(board: list[str]) -> str | None:
+    wins = [
+        (0, 1, 2), (3, 4, 5), (6, 7, 8),
+        (0, 3, 6), (1, 4, 7), (2, 5, 8),
+        (0, 4, 8), (2, 4, 6)
+    ]
+    for a, b, c in wins:
+        if board[a] != " " and board[a] == board[b] == board[c]:
+            return board[a]
+    if " " not in board:
+        return "draw"
+    return None
+
+
+def build_battleship_keyboard(hits: set[int], misses: set[int]) -> InlineKeyboardMarkup:
+    # Поле 5x5 (25 клеток) для компактного и удобного отображения в Telegram
+    rows = []
+    for r in range(5):
+        row = []
+        for c in range(5):
+            idx = r * 5 + c
+            if idx in hits:
+                label = "💥"
+            elif idx in misses:
+                label = "💦"
+            else:
+                label = "🌊"
+            row.append(InlineKeyboardButton(text=label, callback_data=f"bs_{idx}"))
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_next_letter(word: str) -> str:
+    for ch in reversed(word.lower()):
+        if ch not in ("ь", "ъ", "ы", "й"):
+            return ch
+    return word[-1].lower()
+
+
+# --- Главный обработчик бизнес-сообщений ---
 @router.business_message()
 async def handle_business_message(message: Message, bot: Bot):
     if not message.business_connection_id:
         return
 
-    owner_id = business_owners.get(message.business_connection_id)
+    conn_id = message.business_connection_id
+    owner_id = await get_owner_id(bot, conn_id)
     if not owner_id:
-        try:
-            conn = await bot.get_business_connection(message.business_connection_id)
-            owner_id = conn.user.id
-            business_owners[message.business_connection_id] = owner_id
-        except Exception as e:
-            logging.error(f"Ошибка получения подключения: {e}")
-            return
+        return
 
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else None
     user_name = message.from_user.full_name if message.from_user else "Юзер"
+    chat_title = message.chat.full_name or message.chat.title or str(chat_id)
+    content = message.text or message.caption
     text = (message.text or "").strip()
     text_lower = text.lower()
-    
-    # 1. Сохраняем сообщение для слежки
-    if message.text or message.caption:
-        if message.business_connection_id not in tracked_messages:
-            tracked_messages[message.business_connection_id] = {}
-        tracked_messages[message.business_connection_id][message.message_id] = {
-            "text": message.text or message.caption,
+
+    # 1. Сохраняем сообщение в кэш для отслеживания удалений и правок
+    if content or message.photo or message.video or message.voice or message.sticker or message.document:
+        if not content:
+            if message.photo:
+                content = "[Фото]"
+            elif message.video:
+                content = "[Видео]"
+            elif message.voice:
+                content = "[Голосовое сообщение]"
+            elif message.sticker:
+                content = f"[Стикер {message.sticker.emoji or ''}]".strip()
+            elif message.document:
+                content = f"[Файл: {message.document.file_name or 'документ'}]"
+            else:
+                content = "[Медиафайл]"
+
+        tracked_messages.setdefault(conn_id, {})[message.message_id] = {
+            "text": content,
             "user_id": user_id,
             "user_name": user_name,
             "chat_id": chat_id,
+            "chat_title": chat_title,
             "timestamp": time.time()
         }
 
-    # 2. РЕЖИМ ТРОЛЛЯ (Удаляем оригинал и отправляем испорченный)
+    # 2. Режим тролля
     if user_id == owner_id and chat_id in troll_mode:
         if time.time() > troll_mode[chat_id]:
             del troll_mode[chat_id]
-        else:
-            try:
-                # Удаляем оригинальное сообщение
-                await bot.delete_business_messages(
-                    business_connection_id=message.business_connection_id,
-                    message_ids=[message.message_id]
-                )
-                # Генерируем испорченный текст
-                troll_text = "".join(random.choice([c.upper(), c.lower(), f"{c}🤡", f"{c}🔥", f"{c}💀"]) for c in text)
-                # Отправляем новое сообщение от лица бота
-                await message.answer(f"🤡 {troll_text}")
-            except Exception as e:
-                logging.error(f"Ошибка троллинга: {e}")
+        elif text and not text_lower.startswith("."):
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            troll_text = "".join(
+                random.choice([c.upper(), c.lower(), f"{c}🤡", f"{c}🔥", f"{c}💀"])
+                for c in text
+            )
+            await message.answer(f"🤡 {troll_text}")
             return
 
-    # 3. КОМАНДЫ ВЛАДЕЛЬЦА
+    # 3. Активная игра в слова в этом чате
+    if chat_id in word_games and text and not text_lower.startswith("."):
+        game = word_games[chat_id]
+        expected_letter = get_next_letter(game["last_word"])
+        candidate = text_lower.split()[0].strip(".,!?")
+        if candidate.startswith(expected_letter) and candidate not in game["used"]:
+            game["used"].add(candidate)
+            next_char = get_next_letter(candidate)
+            bot_word = next(
+                (w for w in random.sample(WORDS_LIST, len(WORDS_LIST))
+                 if w.startswith(next_char) and w not in game["used"]),
+                None
+            )
+            if bot_word:
+                game["used"].add(bot_word)
+                game["last_word"] = bot_word
+                await message.answer(
+                    f"✅ Принято: <b>{candidate.capitalize()}</b>\n"
+                    f"Мой ход: <b>{bot_word.capitalize()}</b> (тебе на «{get_next_letter(bot_word).upper()}»)",
+                    parse_mode="HTML"
+                )
+            else:
+                del word_games[chat_id]
+                await message.answer(f"🏆 Я не знаю слов на «{next_char.upper()}»! Ты победил!")
+        else:
+            await message.answer(
+                f"❌ Нужно новое слово на букву «<b>{expected_letter.upper()}</b>» (или напиши <code>.w stop</code>).",
+                parse_mode="HTML"
+            )
+        return
+
+    # 4. Команды владельца
     if user_id == owner_id:
-        if text_lower == ".mute":
+        if text_lower == ".help":
+            await message.answer(get_commands_text())
+            return
+
+        elif text_lower == ".mute":
             muted_chats[chat_id] = True
             await message.answer("🔇 Мут включён.")
             return
+
         elif text_lower == ".unmute":
             muted_chats[chat_id] = False
             await message.answer("🔊 Мут выключен.")
             return
+
         elif text_lower == ".troll":
             troll_mode[chat_id] = time.time() + 30
-            await message.answer("🤡 Режим Тролля включён на 30 секунд! Твои сообщения будут удаляться и заменяться.")
+            await message.answer("🤡 Режим Тролля включён на 30 секунд!")
             return
-            
+
         elif text_lower.startswith(".spam "):
             parts = text.split(maxsplit=2)
             if len(parts) < 3:
                 await message.answer("❌ Формат: .spam 5 Привет")
                 return
             try:
-                count = int(parts[1])
-                if count > 50: count = 50
+                count = min(max(int(parts[1]), 1), 50)
                 spam_text = parts[2]
             except ValueError:
+                await message.answer("❌ Количество должно быть числом.")
                 return
 
             status_msg = await message.answer("📤 Отправка: [░░░░░░░░░░] 0%")
             for i in range(1, count + 1):
                 await message.answer(spam_text)
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.2)
                 if i % max(1, count // 10) == 0 or i == count:
                     percent = int((i / count) * 100)
                     filled = int(10 * i / count)
                     bar = "█" * filled + "░" * (10 - filled)
                     try:
                         await status_msg.edit_text(f"📤 Отправка: [{bar}] {percent}%")
-                    except Exception: pass
-            
-            try:
-                await bot.delete_business_messages(
-                    business_connection_id=message.business_connection_id,
-                    message_ids=[status_msg.message_id]
-                )
-            except Exception: pass
+                    except Exception:
+                        pass
+
+            await safe_delete_business_msg(bot, conn_id, status_msg.message_id)
             return
 
         elif text_lower.startswith(".l "):
             heart_text = text[3:].strip()
-            if not heart_text: return
-            await message.answer(make_heart_text(heart_text), parse_mode="HTML")
+            if not heart_text:
+                return
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            await message.answer(make_heart_text(heart_text))
             return
 
         elif text_lower.startswith(".f "):
             target_text = text[3:].strip()
-            if not target_text: return
+            if not target_text:
+                return
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
             try:
                 status_msg = await message.answer("|")
                 current_text = ""
@@ -224,76 +352,118 @@ async def handle_business_message(message: Message, bot: Bot):
                     await status_msg.edit_text(f"{current_text}|")
                     await asyncio.sleep(0.2)
                 await status_msg.edit_text(current_text)
-            except Exception: pass
+            except Exception:
+                pass
             return
 
         # --- ИГРЫ ---
         elif text_lower == ".or":
             games_state[chat_id] = {"game": "or", "p1": None, "p2": None}
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Игрок 1: Орел", callback_data="or_p1_heads"),
-                 InlineKeyboardButton(text="Игрок 1: Решка", callback_data="or_p1_tails")]
+                [
+                    InlineKeyboardButton(text="Игрок 1: Орёл", callback_data="or_p1_heads"),
+                    InlineKeyboardButton(text="Игрок 1: Решка", callback_data="or_p1_tails")
+                ]
             ])
-            await message.answer("Игра Орел или Решка!\nИгрок 1, выбирай:", reply_markup=kb)
+            await message.answer("🪙 Игра «Орёл или Решка»!\nИгрок 1, выбирай:", reply_markup=kb)
             return
-            
+
         elif text_lower == ".b":
             games_state[chat_id] = {"game": "b", "p1": None, "p2": None}
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Игрок 1: Бросить кубик", callback_data="b_p1")]
+                [InlineKeyboardButton(text="🎲 Игрок 1: Бросить кубик", callback_data="b_p1")]
             ])
-            await message.answer("Игра в Кости!\nИгрок 1, бросай:", reply_markup=kb)
+            await message.answer("🎲 Игра в Кости!\nИгрок 1, бросай:", reply_markup=kb)
+            return
+
+        elif text_lower == ".w stop":
+            if chat_id in word_games:
+                del word_games[chat_id]
+                await message.answer("🛑 Игра в слова остановлена.")
             return
 
         elif text_lower == ".w":
-            await message.answer("Игра в Слова: Я говорю слово, ты пишешь на последнюю букву. Начинаем: Арбуз")
-            return
-        elif text_lower == ".x":
-            await message.answer("Крестики-нолики: доска создана (нужна доработка).")
-            return
-        elif text_lower == ".s":
-            await message.answer("Морской бой: поле 10x10 создано (нужна доработка).")
+            start_word = random.choice(WORDS_LIST)
+            word_games[chat_id] = {"last_word": start_word, "used": {start_word}}
+            next_char = get_next_letter(start_word).upper()
+            await message.answer(
+                f"🔤 Игра в Слова началась!\n"
+                f"Моё слово: <b>{start_word.capitalize()}</b>\n"
+                f"Тебе на букву «<b>{next_char}</b>» (остановить: <code>.w stop</code>)",
+                parse_mode="HTML"
+            )
             return
 
-    # 4. Мут
-    if muted_chats.get(chat_id, False) and user_id != owner_id:
-        try:
-            await bot.delete_business_messages(
-                business_connection_id=message.business_connection_id,
-                message_ids=[message.message_id]
+        elif text_lower == ".x":
+            board = [" "] * 9
+            games_state[chat_id] = {"game": "ttt", "board": board, "turn": "❌"}
+            await message.answer(
+                "❌⭕ Крестики-нолики!\nХод: ❌",
+                reply_markup=build_ttt_keyboard(board)
             )
-        except Exception as e:
-            logging.error(f"Ошибка удаления: {e}")
+            return
+
+        elif text_lower == ".s":
+            ships = set(random.sample(range(25), 5))
+            games_state[chat_id] = {
+                "game": "bs",
+                "ships": ships,
+                "hits": set(),
+                "misses": set(),
+                "shots": 12
+            }
+            await message.answer(
+                "🚢 Морской бой (поле 5×5)!\nСпрятано 5 однопалубных кораблей. У тебя 12 выстрелов:",
+                reply_markup=build_battleship_keyboard(set(), set())
+            )
+            return
+
+    # 5. Мут (в Business API бот может удалять только свои сообщения, но попытку оставляем безопасной)
+    if muted_chats.get(chat_id, False) and user_id != owner_id:
+        await safe_delete_business_msg(bot, conn_id, message.message_id)
+
 
 # --- Инлайн-кнопки игр ---
-@router.callback_query(F.data.startswith("or_p1_") | F.data.startswith("or_p2_") | F.data == "b_p1" | F.data == "b_p2")
+@router.callback_query(
+    F.data.startswith("or_p1_")
+    | F.data.startswith("or_p2_")
+    | (F.data == "b_p1")
+    | (F.data == "b_p2")
+    | F.data.startswith("ttt_")
+    | F.data.startswith("bs_")
+)
 async def handle_game_callbacks(callback: CallbackQuery):
     chat_id = callback.message.chat.id
     data = callback.data
     state = games_state.get(chat_id)
-    
+
     if not state:
         await callback.answer("Игра не найдена или уже завершена.", show_alert=True)
         return
 
+    # --- Орёл или решка ---
     if state["game"] == "or":
+        names = {"heads": "Орёл", "tails": "Решка"}
         if data.startswith("or_p1_"):
             state["p1"] = data.split("_")[2]
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Игрок 2: Орел", callback_data="or_p2_heads"),
-                 InlineKeyboardButton(text="Игрок 2: Решка", callback_data="or_p2_tails")]
+                [
+                    InlineKeyboardButton(text="Игрок 2: Орёл", callback_data="or_p2_heads"),
+                    InlineKeyboardButton(text="Игрок 2: Решка", callback_data="or_p2_tails")
+                ]
             ])
-            await callback.message.edit_text(f"Игрок 1 выбрал: {state['p1']}\nИгрок 2, выбирай:", reply_markup=kb)
+            await callback.message.edit_text(
+                f"Игрок 1 выбрал: {names[state['p1']]}\nИгрок 2, выбирай:",
+                reply_markup=kb
+            )
             await callback.answer()
-            
+
         elif data.startswith("or_p2_"):
             state["p2"] = data.split("_")[2]
             result = random.choice(["heads", "tails"])
-            res_text = "Орел" if result == "heads" else "Решка"
-            
             p1_win = state["p1"] == result
             p2_win = state["p2"] == result
-            
+
             if p1_win and p2_win:
                 winner = "Ничья (оба угадали)!"
             elif p1_win:
@@ -302,25 +472,31 @@ async def handle_game_callbacks(callback: CallbackQuery):
                 winner = "Победил Игрок 2!"
             else:
                 winner = "Никто не угадал!"
-                
+
             await callback.message.edit_text(
-                f"Монетка брошена: {res_text}\n"
-                f"Игрок 1: {state['p1']}\n"
-                f"Игрок 2: {state['p2']}\n"
-                f"Результат: {winner}"
+                f"🪙 Монетка брошена: <b>{names[result]}</b>\n"
+                f"Игрок 1: {names[state['p1']]}\n"
+                f"Игрок 2: {names[state['p2']]}\n"
+                f"Результат: <b>{winner}</b>",
+                parse_mode="HTML"
             )
             del games_state[chat_id]
             await callback.answer()
 
+    # --- Кости ---
     elif state["game"] == "b":
         if data == "b_p1":
             state["p1"] = random.randint(1, 6)
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Игрок 2: Бросить кубик", callback_data="b_p2")]
+                [InlineKeyboardButton(text="🎲 Игрок 2: Бросить кубик", callback_data="b_p2")]
             ])
-            await callback.message.edit_text(f"Игрок 1 выбросил: {state['p1']}\nИгрок 2, бросай:", reply_markup=kb)
+            await callback.message.edit_text(
+                f"Игрок 1 выбросил: <b>{state['p1']}</b>\nИгрок 2, бросай:",
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
             await callback.answer()
-            
+
         elif data == "b_p2":
             state["p2"] = random.randint(1, 6)
             if state["p1"] > state["p2"]:
@@ -329,54 +505,179 @@ async def handle_game_callbacks(callback: CallbackQuery):
                 winner = "Победил Игрок 2!"
             else:
                 winner = "Ничья!"
-                
+
             await callback.message.edit_text(
-                f"Игрок 1: {state['p1']}\n"
-                f"Игрок 2: {state['p2']}\n"
-                f"Результат: {winner}"
+                f"🎲 Игрок 1: <b>{state['p1']}</b>\n"
+                f"🎲 Игрок 2: <b>{state['p2']}</b>\n"
+                f"Результат: <b>{winner}</b>",
+                parse_mode="HTML"
             )
             del games_state[chat_id]
             await callback.answer()
 
-# --- Слежка за измененными ---
+    # --- Крестики-нолики ---
+    elif state["game"] == "ttt":
+        idx = int(data.split("_")[1])
+        board = state["board"]
+        if board[idx] != " ":
+            await callback.answer("Клетка уже занята!")
+            return
+
+        board[idx] = state["turn"]
+        winner = check_ttt_winner(board)
+        if winner == "draw":
+            await callback.message.edit_text(
+                "❌⭕ Крестики-нолики — <b>Ничья!</b>",
+                reply_markup=build_ttt_keyboard(board),
+                parse_mode="HTML"
+            )
+            del games_state[chat_id]
+        elif winner:
+            await callback.message.edit_text(
+                f"❌⭕ Крестики-нолики — <b>Победили {winner}!</b>",
+                reply_markup=build_ttt_keyboard(board),
+                parse_mode="HTML"
+            )
+            del games_state[chat_id]
+        else:
+            state["turn"] = "⭕" if state["turn"] == "❌" else "❌"
+            await callback.message.edit_text(
+                f"❌⭕ Крестики-нолики!\nХод: {state['turn']}",
+                reply_markup=build_ttt_keyboard(board)
+            )
+        await callback.answer()
+
+    # --- Морской бой ---
+    elif state["game"] == "bs":
+        idx = int(data.split("_")[1])
+        if idx in state["hits"] or idx in state["misses"]:
+            await callback.answer("Сюда уже стреляли!")
+            return
+
+        state["shots"] -= 1
+        if idx in state["ships"]:
+            state["hits"].add(idx)
+            msg = "💥 Попадание!"
+        else:
+            state["misses"].add(idx)
+            msg = "💦 Мимо!"
+
+        left_ships = len(state["ships"] - state["hits"])
+        if left_ships == 0:
+            await callback.message.edit_text(
+                "🏆 <b>Победа!</b> Все корабли потоплены!",
+                reply_markup=build_battleship_keyboard(state["hits"], state["misses"]),
+                parse_mode="HTML"
+            )
+            del games_state[chat_id]
+        elif state["shots"] <= 0:
+            await callback.message.edit_text(
+                f"💀 <b>Выстрелы закончились!</b> Осталось кораблей: {left_ships}",
+                reply_markup=build_battleship_keyboard(state["hits"] | state["ships"], state["misses"]),
+                parse_mode="HTML"
+            )
+            del games_state[chat_id]
+        else:
+            await callback.message.edit_text(
+                f"🚢 Морской бой! {msg}\nОсталось кораблей: {left_ships} | Выстрелов: {state['shots']}",
+                reply_markup=build_battleship_keyboard(state["hits"], state["misses"])
+            )
+        await callback.answer()
+
+
+# --- Слежка за изменёнными сообщениями (отправка владельцу в ЛС) ---
 @router.edited_business_message()
 async def handle_edited_business_message(message: Message, bot: Bot):
-    if not message.business_connection_id: return
-    tracked = tracked_messages.get(message.business_connection_id, {}).get(message.message_id)
-    if not tracked: return
-    
-    old_text = tracked["text"]
-    new_text = message.text or message.caption or "(без текста)"
-    
+    if not message.business_connection_id:
+        return
+
+    conn_id = message.business_connection_id
+    owner_id = await get_owner_id(bot, conn_id)
+    if not owner_id:
+        return
+
+    tracked = tracked_messages.get(conn_id, {}).get(message.message_id)
+    old_text = tracked["text"] if tracked else "(не было в кэше)"
+    new_text = message.text or message.caption or "(медиа/без текста)"
+    who = tracked["user_name"] if tracked else (message.from_user.full_name if message.from_user else "Неизвестно")
+    chat_title = tracked["chat_title"] if tracked else (message.chat.full_name or message.chat.title or str(message.chat.id))
+
     try:
         await bot.send_message(
-            chat_id=message.chat.id,
-            text=f"✏️ Сообщение изменено\n👤 {tracked['user_name']}\n📝 Было: {old_text[:100]}\n🆕 Стало: {new_text[:100]}"
+            chat_id=owner_id,
+            text=(
+                f"✏️ <b>Сообщение изменено</b>\n"
+                f"💬 Чат: {chat_title}\n"
+                f"👤 От: {who}\n"
+                f"📝 Было: {old_text[:400]}\n"
+                f"🆕 Стало: {new_text[:400]}"
+            ),
+            parse_mode="HTML"
         )
-    except Exception: pass
-    tracked_messages[message.business_connection_id][message.message_id]["text"] = new_text
+    except Exception as e:
+        logging.error(f"Ошибка отправки уведомления о редактировании владельцу: {e}")
 
-# --- Слежка за удаленными ---
+    tracked_messages.setdefault(conn_id, {})[message.message_id] = {
+        "text": new_text,
+        "user_id": message.from_user.id if message.from_user else None,
+        "user_name": who,
+        "chat_id": message.chat.id,
+        "chat_title": chat_title,
+        "timestamp": time.time()
+    }
+
+
+# --- Слежка за удалёнными сообщениями (отправка владельцу в ЛС) ---
 @router.deleted_business_messages()
 async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: Bot):
-    if not event.business_connection_id: return
+    if not event.business_connection_id:
+        return
+
+    conn_id = event.business_connection_id
+    owner_id = await get_owner_id(bot, conn_id)
+    if not owner_id:
+        return
+
+    chat_title = (
+        event.chat.full_name or event.chat.title or str(event.chat.id)
+        if getattr(event, "chat", None) else "Неизвестный чат"
+    )
+
     for msg_id in event.message_ids:
-        tracked = tracked_messages.get(event.business_connection_id, {}).get(msg_id)
+        tracked = tracked_messages.get(conn_id, {}).pop(msg_id, None)
         if tracked:
-            try:
-                await bot.send_message(
-                    chat_id=event.chat.id,
-                    text=f"🗑 Сообщение удалено\n👤 {tracked['user_name']}\n📝 Текст: {tracked['text'][:100]}"
-                )
-            except Exception: pass
+            text_info = tracked["text"][:400]
+            who = tracked["user_name"]
+            chat_title = tracked.get("chat_title") or chat_title
+        else:
+            text_info = "(текст не сохранился в кэше — сообщение было отправлено до запуска/перезапуска бота)"
+            who = "Неизвестно"
+
+        try:
+            await bot.send_message(
+                chat_id=owner_id,
+                text=(
+                    f"🗑 <b>Сообщение удалено</b>\n"
+                    f"💬 Чат: {chat_title}\n"
+                    f"👤 От: {who}\n"
+                    f"📝 Текст: {text_info}"
+                ),
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            logging.error(f"Ошибка отправки уведомления об удалении владельцу: {e}")
+
 
 # --- Запуск ---
 async def main():
     logging.info("Бот запущен...")
-    # Запускаем фоновую задачу для проверки
-    asyncio.create_task(check_deleted_messages())
+    asyncio.create_task(cleanup_tracked_messages())
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    await dp.start_polling(
+        bot,
+        allowed_updates=dp.resolve_used_update_types()
+    )
+
 
 if __name__ == "__main__":
     asyncio.run(main())
