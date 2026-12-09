@@ -852,12 +852,12 @@ async def on_business_connection(connection: BusinessConnection):
 
 # --- Главный обработчик бизнес-сообщений ---
 @router.business_message()
-async def handle_business_message(message: Message, bot_instance: Bot):
+async def handle_business_message(message: Message, bot: Bot):
     if not message.business_connection_id:
         return
 
     conn_id = message.business_connection_id
-    owner_id = await get_owner_id(bot_instance, conn_id)
+    owner_id = await get_owner_id(bot, conn_id)
     if not owner_id:
         return
 
@@ -920,7 +920,7 @@ async def handle_business_message(message: Message, bot_instance: Bot):
             del troll_mode[chat_id]
         elif text and not text_lower.startswith("."):
             style = troll_mode[chat_id]["style"]
-            asyncio.create_task(troll_edit_loop(bot_instance, conn_id, chat_id, message.message_id, text, style))
+            asyncio.create_task(troll_edit_loop(bot, conn_id, chat_id, message.message_id, text, style))
             return
 
     # 4. Игра в слова
@@ -1121,7 +1121,7 @@ async def handle_business_message(message: Message, bot_instance: Bot):
             for i in range(0, len(msg_ids), 50):
                 chunk = msg_ids[i:i + 50]
                 try:
-                    await bot_instance.delete_business_messages(
+                    await bot.delete_business_messages(
                         business_connection_id=conn_id,
                         message_ids=chunk
                     )
@@ -1140,13 +1140,13 @@ async def handle_business_message(message: Message, bot_instance: Bot):
             return
 
         elif text_lower == ".calc":
-            await safe_delete_business_msg(bot_instance, conn_id, message.message_id)
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
             calc_state[chat_id] = {"expr": "", "owner_id": owner_id}
             await message.answer("🧮 <b>Калькулятор</b>\n<code>0</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
             return
 
         elif text_lower == ".q":
-            await safe_delete_business_msg(bot_instance, conn_id, message.message_id)
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
             replied = message.reply_to_message
             if not replied:
                 await message.answer("❌ Ответь командой <code>.q</code> на сообщение, чтобы сделать стикер.", parse_mode="HTML")
@@ -1186,7 +1186,7 @@ async def handle_business_message(message: Message, bot_instance: Bot):
             except ValueError:
                 return
 
-            await safe_delete_business_msg(bot_instance, conn_id, message.message_id)
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
             status_msg = await message.answer(f"📤 Отправка: [░░░░░░░░░░] 0% (0/{count})")
             update_step = max(1, count // 4)
 
@@ -1207,13 +1207,13 @@ async def handle_business_message(message: Message, bot_instance: Bot):
                         pass
 
             await asyncio.sleep(0.4)
-            await safe_delete_business_msg(bot_instance, conn_id, status_msg.message_id)
+            await safe_delete_business_msg(bot, conn_id, status_msg.message_id)
             return
 
         elif text_lower.startswith(".l "):
             heart_text = text[3:].strip()
             if heart_text:
-                await safe_delete_business_msg(bot_instance, conn_id, message.message_id)
+                await safe_delete_business_msg(bot, conn_id, message.message_id)
                 await message.answer(make_heart_text(heart_text))
             return
 
@@ -1221,7 +1221,7 @@ async def handle_business_message(message: Message, bot_instance: Bot):
             if text_lower.startswith(cmd_prefix):
                 anim_text = text[len(cmd_prefix):].strip()
                 if anim_text:
-                    await safe_delete_business_msg(bot_instance, conn_id, message.message_id)
+                    await safe_delete_business_msg(bot, conn_id, message.message_id)
                     asyncio.create_task(run_typing_animation(message, mode, anim_text))
                 return
 
@@ -1298,7 +1298,7 @@ async def handle_business_message(message: Message, bot_instance: Bot):
 
     # 6. Мут чужих сообщений
     if muted_chats.get(chat_id, False) and user_id != owner_id:
-        await safe_delete_business_msg(bot_instance, conn_id, message.message_id)
+        await safe_delete_business_msg(bot, conn_id, message.message_id)
         return
 
     # 7. Уведомление об AFK (раз на чат до возвращения владельца)
@@ -1571,11 +1571,11 @@ async def handle_game_callbacks(callback: CallbackQuery):
 
 # --- Слежка за изменёнными сообщениями ---
 @router.edited_business_message()
-async def handle_edited_business_message(message: Message, bot_instance: Bot):
+async def handle_edited_business_message(message: Message, bot: Bot):
     if not message.business_connection_id:
         return
     conn_id = message.business_connection_id
-    owner_id = await get_owner_id(bot_instance, conn_id)
+    owner_id = await get_owner_id(bot, conn_id)
     if not owner_id:
         return
 
@@ -1591,7 +1591,7 @@ async def handle_edited_business_message(message: Message, bot_instance: Bot):
 
     if cfg["notify_edited"] and old_text != new_text:
         try:
-            await bot_instance.send_message(
+            await bot.send_message(
                 chat_id=owner_id,
                 text=(
                     f"✏️ <b>Сообщение изменено</b>\n"
@@ -1619,11 +1619,11 @@ async def handle_edited_business_message(message: Message, bot_instance: Bot):
 
 # --- Слежка за удалёнными сообщениями ---
 @router.deleted_business_messages()
-async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot_instance: Bot):
+async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: Bot):
     if not event.business_connection_id:
         return
     conn_id = event.business_connection_id
-    owner_id = await get_owner_id(bot_instance, conn_id)
+    owner_id = await get_owner_id(bot, conn_id)
     if not owner_id:
         return
 
@@ -1651,7 +1651,7 @@ async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot_i
             c_title = chat_title
 
         try:
-            await bot_instance.send_message(
+            await bot.send_message(
                 chat_id=owner_id,
                 text=(
                     f"🗑 <b>Сообщение удалено</b>\n"
