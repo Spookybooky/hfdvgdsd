@@ -204,8 +204,7 @@ cached_fast_model: str | None = None
 
 def clean_ai_text(raw: str) -> str:
     # Убираем markdown-звёздочки и решётки заголовков, чтобы в Telegram не торчали **слово**
-    cleaned = re.sub(r"\*{1,3}([^*
-]+?)\*{1,3}", r"", raw)
+    cleaned = re.sub(r"\*{1,3}([^*\n]+?)\*{1,3}", r"\1", raw)
     cleaned = cleaned.replace("**", "").replace("__", "")
     cleaned = re.sub(r"(?m)^#{1,4}\s+", "", cleaned)
     return cleaned.strip()
