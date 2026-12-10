@@ -14,6 +14,11 @@ from aiogram.types import (
     BusinessConnection, BusinessMessagesDeleted, BufferedInputFile
 )
 
+try:
+    import llmf
+except ImportError:
+    llmf = None
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -48,9 +53,15 @@ def init_db():
             notify_edited INTEGER DEFAULT 1,
             ai_autoreply INTEGER DEFAULT 0,
             ai_idle_sec INTEGER DEFAULT 60,
-            ai_persona TEXT DEFAULT 'default'
+            ai_persona TEXT DEFAULT 'default',
+            custom_prompt TEXT DEFAULT ''
         )
     """)
+    try:
+        cur.execute("ALTER TABLE user_settings ADD COLUMN custom_prompt TEXT DEFAULT ''")
+    except Exception:
+        pass
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS chat_autodelete (
             chat_id INTEGER PRIMARY KEY,
@@ -134,10 +145,10 @@ async def db_fetchone(query: str, params: tuple = ()):
 
 PERSONAS = {
     "default": {
-        "title": "🤖 Секретарь",
+        "title": "🤖 Помощник создателя",
         "prompt": (
-            "Ты личный секретарь владельца Telegram-аккаунта. Отвечай коротко, дружелюбно, "
-            "по-человечески и по делу на русском языке, пока владелец занят."
+            "Ты личный помощник создателя этого Telegram-аккаунта. Отвечай коротко, дружелюбно, "
+            "по-человечески и по делу на русском языке, пока создатель занят."
         )
     },
     "anime": {
@@ -181,7 +192,8 @@ afk_notified_chats = {}
 
 async def get_user_settings(owner_id: int) -> dict:
     row = await db_fetchone(
-        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona FROM user_settings WHERE owner_id = ?",
+        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt "
+        "FROM user_settings WHERE owner_id = ?",
         (owner_id,)
     )
     if not row:
@@ -194,7 +206,8 @@ async def get_user_settings(owner_id: int) -> dict:
             "notify_edited": True,
             "ai_autoreply": False,
             "ai_idle_sec": 60,
-            "ai_persona": "default"
+            "ai_persona": "default",
+            "custom_prompt": ""
         }
     persona = row[4] if row[4] in PERSONAS else "default"
     return {
@@ -202,13 +215,14 @@ async def get_user_settings(owner_id: int) -> dict:
         "notify_edited": bool(row[1]),
         "ai_autoreply": bool(row[2]),
         "ai_idle_sec": int(row[3]),
-        "ai_persona": persona
+        "ai_persona": persona,
+        "custom_prompt": row[5] or ""
     }
 
 
 async def update_user_setting(owner_id: int, field: str, value):
     await get_user_settings(owner_id)
-    allowed = {"notify_deleted", "notify_edited", "ai_autoreply", "ai_idle_sec", "ai_persona"}
+    allowed = {"notify_deleted", "notify_edited", "ai_autoreply", "ai_idle_sec", "ai_persona", "custom_prompt"}
     if field not in allowed:
         return
     await db_execute(f"UPDATE user_settings SET {field} = ? WHERE owner_id = ?", (value, owner_id))
@@ -440,29 +454,64 @@ def render_quote_webp(author: str, quote_text: str) -> bytes:
     return buf.getvalue()
 
 
-# --- Запрос к нейросети (бесплатные модели OpenRouter с автоперебором запасных) ---
-async def ask_ai_reply(owner_id: int, chat_id: int, user_name: str, user_text: str) -> str | None:
+# --- Универсальный вызов нейросети (llmf + запасной OpenRouter) ---
+def _call_llmf_sync(messages: list[dict]) -> str | None:
+    if llmf is None:
+        return None
+    try:
+        if hasattr(llmf, "chat"):
+            res = llmf.chat(messages)
+            if isinstance(res, str) and res.strip():
+                return res.strip()
+            if isinstance(res, dict):
+                txt = res.get("content") or res.get("text") or res.get("response")
+                if txt and str(txt).strip():
+                    return str(txt).strip()
+        if hasattr(llmf, "Client"):
+            client = llmf.Client()
+            if hasattr(client, "chat"):
+                res = client.chat(messages)
+                if isinstance(res, str) and res.strip():
+                    return res.strip()
+                if isinstance(res, dict):
+                    txt = res.get("content") or res.get("text") or res.get("response")
+                    if txt and str(txt).strip():
+                        return str(txt).strip()
+            if hasattr(client, "generate"):
+                joined = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+                res = client.generate(joined)
+                if res and str(res).strip():
+                    return str(res).strip()
+        if hasattr(llmf, "generate"):
+            joined = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+            res = llmf.generate(joined)
+            if res and str(res).strip():
+                return str(res).strip()
+    except Exception as e:
+        logging.warning(f"llmf не ответил: {e}")
+    return None
+
+
+async def generate_llm_response(messages: list[dict], max_tokens: int = 350) -> str | None:
+    # 1. Сначала пробуем llmf (бесплатные регионально-доступные модели без ключа)
+    if llmf is not None:
+        llmf_ans = await asyncio.to_thread(_call_llmf_sync, messages)
+        if llmf_ans:
+            return llmf_ans
+
+    # 2. Запасной вариант через OpenRouter / OpenAI-совместимый API
     if not AI_API_KEY:
         return None
-    cfg = await get_user_settings(owner_id)
-    persona_cfg = PERSONAS.get(cfg["ai_persona"], PERSONAS["default"])
-    hist = ai_history.setdefault(chat_id, [])
-    user_entry = {"role": "user", "content": f"{user_name}: {user_text}"}
-    hist.append(user_entry)
-    if len(hist) > 10:
-        hist[:] = hist[-10:]
 
-    messages = [{"role": "system", "content": persona_cfg["prompt"]}] + hist
     url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
     headers = {"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"}
-
     candidates = [AI_MODEL] + [m for m in FREE_FALLBACK_MODELS if m != AI_MODEL]
 
     async with aiohttp.ClientSession() as session:
         for model_name in candidates:
-            payload = {"model": model_name, "messages": messages, "max_tokens": 250, "temperature": 0.75}
+            payload = {"model": model_name, "messages": messages, "max_tokens": max_tokens, "temperature": 0.75}
             try:
-                async with session.post(url, json=payload, headers=headers, timeout=15) as resp:
+                async with session.post(url, json=payload, headers=headers, timeout=18) as resp:
                     if resp.status != 200:
                         err = await resp.text()
                         logging.warning(f"Модель {model_name} вернула {resp.status}: {err[:120]}")
@@ -472,17 +521,45 @@ async def ask_ai_reply(owner_id: int, chat_id: int, user_name: str, user_text: s
                     if not choices:
                         continue
                     reply = (choices[0].get("message", {}).get("content") or "").strip()
-                    if not reply:
-                        continue
-                    hist.append({"role": "assistant", "content": reply})
-                    return reply
+                    if reply:
+                        return reply
             except Exception as e:
                 logging.warning(f"Сбой модели {model_name}: {e}")
                 continue
+    return None
+
+
+async def ask_ai_reply(owner_id: int, chat_id: int, user_name: str, user_text: str) -> str | None:
+    cfg = await get_user_settings(owner_id)
+    persona_cfg = PERSONAS.get(cfg["ai_persona"], PERSONAS["default"])
+    system_prompt = cfg["custom_prompt"].strip() if cfg["custom_prompt"].strip() else persona_cfg["prompt"]
+
+    hist = ai_history.setdefault(chat_id, [])
+    user_entry = {"role": "user", "content": f"Сообщение от {user_name}: {user_text}"}
+    hist.append(user_entry)
+    if len(hist) > 10:
+        hist[:] = hist[-10:]
+
+    messages = [{"role": "system", "content": system_prompt}] + hist
+    reply = await generate_llm_response(messages, max_tokens=260)
+    if reply:
+        hist.append({"role": "assistant", "content": reply})
+        return reply
 
     if hist and hist[-1] is user_entry:
         hist.pop()
     return None
+
+
+async def ask_ai_direct(question: str) -> str | None:
+    messages = [
+        {
+            "role": "system",
+            "content": "Ты умный и лаконичный ИИ-помощник в Telegram. Отвечай чётко, понятно и по делу на русском языке."
+        },
+        {"role": "user", "content": question}
+    ]
+    return await generate_llm_response(messages, max_tokens=500)
 
 
 # --- Меню и настройки ---
@@ -498,7 +575,7 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     del_status = "🟢 ВКЛ" if cfg["notify_deleted"] else "🔴 ВЫКЛ"
     edit_status = "🟢 ВКЛ" if cfg["notify_edited"] else "🔴 ВЫКЛ"
     ai_status = "🟢 ВКЛ" if cfg["ai_autoreply"] else "🔴 ВЫКЛ"
-    ai_ready = "" if AI_API_KEY else " (нет AI_API_KEY)"
+    ai_ready = "" if (AI_API_KEY or llmf is not None) else " (нужен llmf или AI_API_KEY)"
     persona_title = PERSONAS[cfg["ai_persona"]]["title"]
 
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -514,6 +591,11 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
 def get_commands_text() -> str:
     return (
         "📋 <b>Список команд</b>\n\n"
+        "<b>🤖 Нейросеть и автоответчик</b>\n"
+        "├ <code>.ai [вопрос]</code> — спросить нейросеть прямо в чате\n"
+        "├ <code>.autoreply on</code> / <code>off</code> — вкл/выкл ИИ-автоответчик в ЛС\n"
+        "├ <code>.prompt [текст]</code> — свой промпт для автоответчика\n"
+        "└ <code>.prompt reset</code> — сбросить промпт на стандартный\n\n"
         "<b>🗑 Автоудаление и очистка</b>\n"
         "├ <code>.autodel 1h</code> / <code>1d</code> / <code>30m</code> / <code>off</code>\n"
         "│  └ автоудаление входящих собеседника\n"
@@ -533,11 +615,11 @@ def get_commands_text() -> str:
         "├ <code>.spam [кол-во] [текст]</code> — отправка с прогресс-баром\n"
         "└ <code>.mute</code> / <code>.unmute</code> — мут чата\n\n"
         "<b>✨ Анимации текста</b>\n"
-        "├ <code>.f [текст]</code> — посимвольный набор\n"
-        "├ <code>.hack [текст]</code> — взлом-перебор\n"
-        "├ <code>.wave [текст]</code> — волна регистра\n"
-        "├ <code>.love [текст]</code> — пульсация сердец\n"
-        "└ <code>.glitch [текст]</code> — глитч-эффект\n\n"
+        "├ <code>.f [текст]</code> — плавный матричный набор\n"
+        "├ <code>.hack [текст]</code> — расшифровка взлома со шкалой\n"
+        "├ <code>.wave [текст]</code> — бегущая неоновая волна\n"
+        "├ <code>.love [текст]</code> — сердечный импульс\n"
+        "└ <code>.glitch [текст]</code> — кибер-сбой и стабилизация\n\n"
         "<b>🤡 Режим тролля (30 сек)</b>\n"
         "└ <code>.troll</code> [<code>anime</code> / <code>boomer</code> / <code>caps</code>]\n\n"
         "<b>🎮 Мини-игры в бизнес-чатах</b>\n"
@@ -610,8 +692,8 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     elif data == "cfg_toggle_edited":
         await update_user_setting(owner_id, "notify_edited", 0 if cfg["notify_edited"] else 1)
     elif data == "cfg_toggle_ai":
-        if not AI_API_KEY and not cfg["ai_autoreply"]:
-            await callback.answer("⚠️ Сначала задай AI_API_KEY в переменных окружения!", show_alert=True)
+        if not AI_API_KEY and llmf is None and not cfg["ai_autoreply"]:
+            await callback.answer("⚠️ Установи llmf или задай AI_API_KEY!", show_alert=True)
             return
         await update_user_setting(owner_id, "ai_autoreply", 0 if cfg["ai_autoreply"] else 1)
     elif data == "cfg_cycle_persona":
@@ -619,7 +701,7 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         nxt_p = PERSONA_ORDER[(PERSONA_ORDER.index(cur_p) + 1) % len(PERSONA_ORDER)]
         await update_user_setting(owner_id, "ai_persona", nxt_p)
     elif data == "cfg_cycle_idle":
-        steps = [15, 30, 60, 180, 300]
+        steps = [0, 15, 30, 60, 180, 300]
         cur = cfg["ai_idle_sec"]
         nxt = steps[(steps.index(cur) + 1) % len(steps)] if cur in steps else 60
         await update_user_setting(owner_id, "ai_idle_sec", nxt)
@@ -636,7 +718,7 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     await callback.answer("Сохранено ✅")
 
 
-# --- Анимации печати ---
+# --- Улучшенные визуальные анимации текста ---
 async def safe_edit_text(msg: Message, text: str, parse_mode: str | None = None):
     try:
         if parse_mode:
@@ -647,58 +729,120 @@ async def safe_edit_text(msg: Message, text: str, parse_mode: str | None = None)
         logging.debug(f"Пропуск edit_text: {e}")
 
 
+def escape_html(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 async def run_typing_animation(message: Message, mode: str, target_text: str):
     try:
-        msg = await message.answer("⏳")
+        safe_target = escape_html(target_text)
+        msg = await message.answer("✨ <i>Инициализация...</i>", parse_mode="HTML")
+        await asyncio.sleep(0.35)
+
         if mode == "f":
-            cur = ""
-            step = max(1, len(target_text) // 16)
-            for idx, ch in enumerate(target_text, start=1):
-                cur += ch
-                if idx == len(target_text) or idx % step == 0:
-                    await safe_edit_text(msg, f"{cur}▌")
-                    await asyncio.sleep(0.22)
-            await safe_edit_text(msg, target_text)
+            n = len(target_text)
+            steps = min(n, 14)
+            for s in range(1, steps + 1):
+                cut = max(1, round(n * s / steps))
+                part = escape_html(target_text[:cut])
+                cursor = "█" if s % 2 == 1 else "▌"
+                if cut < n:
+                    await safe_edit_text(msg, f"⌨️ <code>{part}{cursor}</code>", parse_mode="HTML")
+                    await asyncio.sleep(0.38)
+            await safe_edit_text(msg, f"💬 <b>{safe_target}</b>", parse_mode="HTML")
 
         elif mode == "hack":
-            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%&*"
-            revealed = ""
-            for ch in target_text:
-                if ch != " ":
-                    noise = "".join(random.choice(alphabet) for _ in range(max(1, min(14, len(target_text) - len(revealed)))))
-                    await safe_edit_text(msg, f"<code>{revealed}{noise}</code>", parse_mode="HTML")
-                    await asyncio.sleep(0.18)
-                revealed += ch
-            await safe_edit_text(msg, f"🔓 <b>{target_text}</b>", parse_mode="HTML")
+            cipher_chars = "01#$%&@*!?/\\=+<>~^"
+            n = len(target_text)
+            frames = 10
+            for frame in range(1, frames + 1):
+                unlocked = int(n * (frame - 1) / frames)
+                bar_filled = int(10 * frame / frames)
+                bar = "▰" * bar_filled + "▱" * (10 - bar_filled)
+                pct = int(100 * frame / frames)
+
+                built = []
+                for idx, ch in enumerate(target_text):
+                    if idx < unlocked or ch == " ":
+                        built.append(ch)
+                    else:
+                        built.append(random.choice(cipher_chars))
+                scrambled = escape_html("".join(built))
+                await safe_edit_text(
+                    msg,
+                    f"🖥 <b>[DECRYPTING {pct}%]</b> <code>{bar}</code>\n"
+                    f"<code>&gt; {scrambled}</code>",
+                    parse_mode="HTML"
+                )
+                await asyncio.sleep(0.42)
+
+            await safe_edit_text(
+                msg,
+                f"🔓 <b>[ACCESS GRANTED]</b>\n<b>{safe_target}</b>",
+                parse_mode="HTML"
+            )
 
         elif mode == "wave":
-            clean = target_text
-            indices = [i for i, c in enumerate(clean) if c.isalpha()]
-            if not indices:
-                await safe_edit_text(msg, target_text)
-                return
-            stride = max(1, len(indices) // 12)
-            for i in indices[::stride]:
-                waved = clean[:i] + (clean[i].upper() if clean[i].islower() else clean[i].lower()) + clean[i + 1:]
-                await safe_edit_text(msg, f"🌊 {waved}")
-                await asyncio.sleep(0.24)
-            await safe_edit_text(msg, target_text)
+            n = len(target_text)
+            frames = 10
+            for frame in range(frames):
+                center = int((frame / max(1, frames - 1)) * (n - 1))
+                out = []
+                for idx, ch in enumerate(target_text):
+                    dist = abs(idx - center)
+                    if ch.isalpha():
+                        out.append(ch.upper() if dist <= 1 else ch.lower())
+                    else:
+                        out.append(ch)
+                waved = escape_html("".join(out))
+                left_sp = "·" * (frame % 4)
+                right_sp = "·" * (3 - (frame % 4))
+                await safe_edit_text(
+                    msg,
+                    f"🌊 {left_sp} <b>{waved}</b> {right_sp} 🌊",
+                    parse_mode="HTML"
+                )
+                await asyncio.sleep(0.38)
+            await safe_edit_text(msg, f"✨ <b>{safe_target}</b> ✨", parse_mode="HTML")
 
         elif mode == "love":
-            for fr in ["💓", "💗", "💖", "💘", "❤️"]:
-                await safe_edit_text(msg, f"{fr} {target_text} {fr}")
-                await asyncio.sleep(0.32)
+            stages = [
+                ("🤍", "♡ · · · · · ♡"),
+                ("💓", "♥ ♡ · · · ♡ ♥"),
+                ("💗", "♥ ♥ ♡ · ♡ ♥ ♥"),
+                ("💖", "💞 ✨ 💞 ✨ 💞"),
+                ("💘", "❤️‍🔥 ❤️ ❤️‍🔥 ❤️ ❤️‍🔥"),
+            ]
+            for icon, border in stages:
+                await safe_edit_text(
+                    msg,
+                    f"{border}\n{icon} <b>{safe_target}</b> {icon}\n{border}",
+                    parse_mode="HTML"
+                )
+                await asyncio.sleep(0.45)
+            await safe_edit_text(msg, f"❤️ <b>{safe_target}</b> ❤️", parse_mode="HTML")
 
         elif mode == "glitch":
-            marks = ["̷", "̸", "̶", "̴"]
-            for _ in range(4):
-                glitched = "".join(
-                    c + (random.choice(marks) if c.isalnum() and random.random() < 0.45 else "")
-                    for c in target_text
+            glitch_pool = "▓▒░█▄▀■□⚡✖"
+            n = len(target_text)
+            for frame in range(7):
+                corrupted = []
+                for ch in target_text:
+                    if ch == " ":
+                        corrupted.append("   " if frame % 2 == 0 else " ")
+                    elif random.random() < 0.35:
+                        corrupted.append(random.choice(glitch_pool))
+                    else:
+                        corrupted.append(ch.upper() if random.random() < 0.5 else ch.lower())
+                line = escape_html("".join(corrupted))
+                prefix = "⚡ [ERR_0x9F]" if frame % 2 == 0 else "⚠️ [SIGNAL_LOST]"
+                await safe_edit_text(
+                    msg,
+                    f"<code>{prefix}</code>\n<code>{line}</code>",
+                    parse_mode="HTML"
                 )
-                await safe_edit_text(msg, f"⚡ {glitched}")
-                await asyncio.sleep(0.28)
-            await safe_edit_text(msg, target_text)
+                await asyncio.sleep(0.40)
+            await safe_edit_text(msg, f"⚡ <b>{safe_target}</b>", parse_mode="HTML")
     except Exception as e:
         logging.warning(f"Ошибка анимации {mode}: {e}")
 
@@ -965,6 +1109,69 @@ async def handle_business_message(message: Message, bot: Bot):
             await message.answer(get_commands_text(), parse_mode="HTML")
             return
 
+        # --- Прямой вопрос к нейросети (.ai вопрос) ---
+        elif text_lower.startswith(".ai "):
+            question = text[4:].strip()
+            if not question:
+                await message.answer("❌ Напиши вопрос после команды: <code>.ai как работает квантовый компьютер?</code>", parse_mode="HTML")
+                return
+            wait_msg = await message.answer("🧠 <i>Думаю над ответом...</i>", parse_mode="HTML")
+            answer = await ask_ai_direct(question)
+            if answer:
+                await safe_edit_text(
+                    wait_msg,
+                    f"🤖 <b>Ответ ИИ:</b>\n\n{escape_html(answer)}",
+                    parse_mode="HTML"
+                )
+            else:
+                await safe_edit_text(
+                    wait_msg,
+                    "⚠️ Нейросеть не ответила. Проверь, установлен ли <code>llmf</code> или задан <code>AI_API_KEY</code>.",
+                    parse_mode="HTML"
+                )
+            return
+
+        # --- Управление ИИ-автоответчиком и промптом ---
+        elif text_lower.startswith(".autoreply"):
+            parts = text_lower.split(maxsplit=1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if arg in ("on", "вкл", "1"):
+                await update_user_setting(owner_id, "ai_autoreply", 1)
+                await message.answer("🤖 ИИ-автоответчик в ЛС <b>включён</b>.", parse_mode="HTML")
+            elif arg in ("off", "выкл", "0"):
+                await update_user_setting(owner_id, "ai_autoreply", 0)
+                await message.answer("🔴 ИИ-автоответчик в ЛС <b>выключен</b>.", parse_mode="HTML")
+            else:
+                st = "включён 🟢" if cfg["ai_autoreply"] else "выключен 🔴"
+                await message.answer(
+                    f"🤖 Статус ИИ-автоответчика: <b>{st}</b>\n"
+                    f"Управление: <code>.autoreply on</code> или <code>.autoreply off</code>",
+                    parse_mode="HTML"
+                )
+            return
+
+        elif text_lower.startswith(".prompt"):
+            parts = text.split(maxsplit=1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if not arg:
+                cur_p = cfg["custom_prompt"] or PERSONAS[cfg["ai_persona"]]["prompt"]
+                await message.answer(
+                    f"📝 <b>Текущий промпт автоответчика:</b>\n<code>{escape_html(cur_p)}</code>\n\n"
+                    f"Изменить: <code>.prompt Ты помощник создателя, отвечай кратко...</code>\n"
+                    f"Сбросить: <code>.prompt reset</code>",
+                    parse_mode="HTML"
+                )
+            elif arg.lower() in ("reset", "сброс", "default"):
+                await update_user_setting(owner_id, "custom_prompt", "")
+                await message.answer("♻️ Промпт автоответчика сброшен на стандартный.", parse_mode="HTML")
+            else:
+                await update_user_setting(owner_id, "custom_prompt", arg)
+                await message.answer(
+                    f"✅ Новый промпт автоответчика сохранён:\n<code>{escape_html(arg)}</code>",
+                    parse_mode="HTML"
+                )
+            return
+
         elif text_lower.startswith(".afk"):
             parts = text.split(maxsplit=1)
             reason = parts[1].strip() if len(parts) > 1 else ""
@@ -1058,6 +1265,7 @@ async def handle_business_message(message: Message, bot: Bot):
             cur_ttl = await get_chat_ttl(chat_id)
             afk_st = await get_afk_status(owner_id)
             muted_st = "да" if muted_chats.get(chat_id, False) else "нет"
+            ai_st = "вкл" if cfg["ai_autoreply"] else "выкл"
             await message.answer(
                 f"📊 <b>Статистика чата</b>\n"
                 f"├ Сообщений в кэше: <b>{cached_cnt_row[0] if cached_cnt_row else 0}</b>\n"
@@ -1065,6 +1273,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 f"├ Таймер автоудаления: <b>{format_duration(cur_ttl)}</b>\n"
                 f"├ Заметок в чате: <b>{notes_cnt}</b>\n"
                 f"├ Мут чата: <b>{muted_st}</b>\n"
+                f"├ ИИ-автоответчик: <b>{ai_st}</b>\n"
                 f"└ AFK: <b>{'вкл' if afk_st['is_afk'] else 'выкл'}</b>",
                 parse_mode="HTML"
             )
