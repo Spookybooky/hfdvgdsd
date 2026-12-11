@@ -1,21 +1,33 @@
 import asyncio
+import logging
+import os
 import random
 import re
 import time
+import aiohttp
 from aiogram import Router, F
+from aiogram.filters import CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+
+try:
+    import llmf
+except ImportError:
+    llmf = None
 
 games_router = Router()
 
 # Хранилища активных игровых сессий в памяти
-ttt_games = {}      # .x — Крестики-нолики 3x3
-bs_games = {}       # .s — Морской бой 5x5 (4 корабля) с расстановкой в ЛС
-bs_user_map = {}    # user_id -> game_id (поиск активного морского боя игрока из ЛС)
-word_games = {}     # .w — Игра в слова
-duel_games = {}     # .duel — Ковбойская дуэль на реакцию
-dice_games = {}     # .b — Кости с настоящим эмодзи-кубиком 🎲
-rps_games = {}      # .rps — Камень-ножницы-бумага
-coin_games = {}     # .or — Монетка (Орёл / Решка)
+ttt_games = {}          # .x — Крестики-нолики 3x3
+bs_games = {}           # .s — Морской бой 5x5 (4 корабля): расстановка в ЛС -> бой в чате
+bs_user_map = {}        # user_id -> game_id (поиск активного морского боя игрока из ЛС)
+word_games = {}         # .w — Игра в слова (с проверкой существования слова через ИИ / llmf)
+word_valid_cache = {}   # (lang, word) -> bool
+duel_games = {}         # .duel — Ковбойская дуэль на реакцию
+dice_games = {}         # .b — Кости с настоящим эмодзи-кубиком 🎲
+basket_games = {}       # .bb / .basket — Баскетбол 🏀 до 5 очков
+bowling_games = {}      # .bw / .bowl — Боулинг / кегли 🎳 (страйк = +5 баллов)
+rps_games = {}          # .rps — Камень-ножницы-бумага
+coin_games = {}         # .or — Монетка (Орёл / Решка)
 
 # Предлоги, союзы, частицы и местоимения (RU + EN), которые нельзя засчитывать как слова
 STOP_WORDS = {
@@ -36,7 +48,7 @@ STOP_WORDS = {
     "кто", "чей", "чья", "чьё", "чьи", "это", "тот", "эта", "этот", "эти", "те",
     "весь", "вся", "всё", "все", "сам", "сама", "само", "сами", "такой", "какой",
     "тут", "там", "где", "куда", "откуда", "зачем", "почему", "так", "очень", "ну",
-    "ой", "ах", "ох", "эх", "ура", "ага", "угу", "нет", "ок", "окей",
+    "ой", "ах", "ох", "эх", "ура", "ага", "угу", "нет", "ок", "окей", "ато",
     # Английские предлоги, артикли, союзы, местоимения
     "a", "an", "the", "in", "on", "at", "to", "for", "of", "with", "by", "from",
     "up", "about", "into", "over", "after", "under", "again", "further", "then",
@@ -88,6 +100,16 @@ async def _safe_edit(bot, conn_id: str | None, chat_id: int, msg_id: int, text: 
         pass
 
 
+async def _safe_send_dice(bot, conn_id: str | None, chat_id: int, emoji: str):
+    if conn_id:
+        return await bot.send_dice(
+            business_connection_id=conn_id,
+            chat_id=chat_id,
+            emoji=emoji
+        )
+    return await bot.send_dice(chat_id=chat_id, emoji=emoji)
+
+
 # =====================================================================
 # 1. КРЕСТИКИ-НОЛИКИ (.x) С АНИМАЦИЕЙ ПОБЕДНОЙ ЛИНИИ И ВСПЫШКОЙ 🟩/⬜
 # =====================================================================
@@ -133,12 +155,10 @@ async def _animate_ttt_victory(
 ):
     header = f"❌⭕ <b>Крестики-нолики</b>\n\n🏆 Победил <b>{winner_name}</b> ({'❌' if win_symbol == 'X' else '⭕'})!"
 
-    # Кадр 1: Показываем именно победную линию из 🟩 на фоне ⬜
     line_board = ["🟩" if idx in win_line else "⬜" for idx in range(9)]
     await _safe_edit(bot, conn_id, chat_id, msg_id, header, _ttt_keyboard(chat_id, line_board))
     await asyncio.sleep(0.85)
 
-    # Кадры 2-4: Вспышка всего поля 🟩 -> ⬜ -> 🟩
     frames = [
         ["🟩"] * 9,
         ["⬜"] * 9,
@@ -231,7 +251,7 @@ async def cb_ttt(callback: CallbackQuery):
 
 
 # =====================================================================
-# 2. МОРСКОЙ БОЙ 5x5 (.s) — РАССТАНОВКА И БОЙ В ЛС У БОТА
+# 2. МОРСКОЙ БОЙ 5x5 (.s) — РАССТАНОВКА В ЛС БОТА -> БОЙ ОБРАТНО В ЧАТЕ
 # =====================================================================
 BS_SIZE = 5
 BS_SHIPS = 4
@@ -253,18 +273,22 @@ def _bs_setup_kb(game_id: str, ships: set[int]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _bs_dm_battle_kb(game_id: str, game: dict, viewer_key: str) -> InlineKeyboardMarkup:
-    # В ЛС каждый игрок видит поле СОПЕРНИКА, по которому стреляет
-    enemy_key = "p2" if viewer_key == "p1" else "p1"
-    enemy_ships = game[enemy_key]["ships"]
-    enemy_hits = game[enemy_key]["hits"]
+def _bs_chat_battle_kb(game_id: str, game: dict) -> InlineKeyboardMarkup:
+    """
+    Поле в общем чате показывает флот ЗАЩИЩАЮЩЕГОСЯ игрока (того, в кого сейчас стреляют).
+    Корабли скрыты до попадания: видны только промахи (•) и попадания (💥).
+    """
+    shooter = game["turn"]
+    target = "p2" if shooter == "p1" else "p1"
+    target_ships = game[target]["ships"]
+    target_hits = game[target]["hits"]
     rows = []
     for r in range(BS_SIZE):
         row = []
         for c in range(BS_SIZE):
             idx = r * BS_SIZE + c
-            if idx in enemy_hits:
-                icon = "💥" if idx in enemy_ships else "•"
+            if idx in target_hits:
+                icon = "💥" if idx in target_ships else "•"
             else:
                 icon = "🌊"
             row.append(InlineKeyboardButton(text=icon, callback_data=f"bsshot_{game_id}_{idx}"))
@@ -299,25 +323,27 @@ async def _send_bs_setup_to_dm(bot, game_id: str, player_key: str) -> bool:
             text=(
                 f"⚓️ <b>Морской бой 5×5 — Расстановка флота</b>\n\n"
                 f"Расставь <b>{BS_SHIPS} корабля</b> (выбрано: {len(pdata['ships'])}/{BS_SHIPS}).\n"
-                f"Соперник не видит твоё поле! Когда закончишь, нажми <b>«✅ Готово»</b>:"
+                f"Соперник не видит твоё поле! Когда закончишь, нажми <b>«✅ Готово»</b> — "
+                f"после готовности обоих игроков бой вернётся обратно в чат:"
             ),
             reply_markup=_bs_setup_kb(game_id, pdata["ships"]),
             parse_mode="HTML"
         )
         pdata["dm_msg_id"] = sent.message_id
         return True
-    except Exception:
+    except Exception as e:
+        logging.warning(f"Не удалось отправить расстановку Морского боя в ЛС {pdata['id']}: {e}")
         return False
 
 
 async def _update_bs_lobby_msg(bot, game: dict):
     p1 = game["p1"]
     p2 = game["p2"]
-    p1_st = "✅ расставил корабли" if p1["ready"] else ("🛠 расставляет в ЛС..." if p1["dm_opened"] else "⏳ не зашёл в ЛС")
+    p1_st = "✅ расставил корабли" if p1["ready"] else ("🛠 расставляет в ЛС..." if p1["dm_opened"] else "⏳ не открыл ЛС")
     if p2["id"] is None:
         p2_line = "• Игрок 2: <i>ожидаем входа...</i>"
     else:
-        p2_st = "✅ расставил корабли" if p2["ready"] else ("🛠 расставляет в ЛС..." if p2["dm_opened"] else "⏳ не зашёл в ЛС")
+        p2_st = "✅ расставил корабли" if p2["ready"] else ("🛠 расставляет в ЛС..." if p2["dm_opened"] else "⏳ не открыл ЛС")
         p2_line = f"• <b>{p2['name']}</b>: {p2_st}"
 
     me = await bot.get_me()
@@ -337,48 +363,72 @@ async def _update_bs_lobby_msg(bot, game: dict):
             f"⚓️ <b>Морской бой 5×5</b>\n\n"
             f"• <b>{p1['name']}</b>: {p1_st}\n"
             f"{p2_line}\n\n"
-            f"👉 Оба игрока должны перейти в <b>ЛС с ботом</b> и расставить свои {BS_SHIPS} корабля. "
-            f"Как только оба нажмут «Готово», бой начнётся прямо в ЛС!"
+            f"👉 Оба игрока переходят в <b>ЛС с ботом</b> и скрытно ставят по {BS_SHIPS} корабля. "
+            f"Как только оба нажмут «✅ Готово», стрельба вернётся прямо сюда в чат!"
         ),
         InlineKeyboardMarkup(inline_keyboard=rows)
     )
 
 
-async def _start_bs_battle_in_dms(bot, game_id: str):
+def _format_bs_chat_board_text(game: dict, event_line: str = "") -> str:
+    shooter = game["turn"]
+    target = "p2" if shooter == "p1" else "p1"
+    p1 = game["p1"]
+    p2 = game["p2"]
+    p1_alive = BS_SHIPS - len(p1["ships"].intersection(p1["hits"]))
+    p2_alive = BS_SHIPS - len(p2["ships"].intersection(p2["hits"]))
+
+    ev_block = f"{event_line}\n\n" if event_line else ""
+    return (
+        f"🔥 <b>Морской бой 5×5 — Сражение в чате!</b>\n"
+        f"🚢 Корабли: <b>{p1['name']}</b> ({p1_alive}/{BS_SHIPS}) vs <b>{p2['name']}</b> ({p2_alive}/{BS_SHIPS})\n\n"
+        f"{ev_block}"
+        f"🎯 Сейчас стреляет: <b>{game[shooter]['name']}</b>\n"
+        f"👇 Поле игрока <b>{game[target]['name']}</b> (жми на клетку для выстрела):"
+    )
+
+
+async def _start_bs_battle_in_chat(bot, game_id: str):
     game = bs_games.get(game_id)
     if not game:
         return
     game["phase"] = "battle"
     game["turn"] = "p1"
 
+    # Уведомляем в ЛС, что можно возвращаться в чат
+    for pkey in ("p1", "p2"):
+        if game[pkey].get("dm_msg_id"):
+            await _safe_edit(
+                bot,
+                None,
+                game[pkey]["id"],
+                game[pkey]["dm_msg_id"],
+                (
+                    f"✅ <b>Оба флота готовы!</b>\n\n"
+                    f"Твоя расстановка:\n{_bs_own_grid_text(game[pkey])}\n\n"
+                    f"🔙 <b>Возвращайся в чат переписки</b> — стрельба уже идёт там!"
+                ),
+                None
+            )
+
+    # Возвращаем игру в исходный чат (обновляем сообщение лобби полем для стрельбы)
     await _safe_edit(
         bot,
         game["conn_id"],
         game["chat_id"],
         game["lobby_msg_id"],
-        (
-            f"🔥 <b>Морской бой 5×5 начался!</b>\n\n"
-            f"⚔️ <b>{game['p1']['name']}</b> vs <b>{game['p2']['name']}</b>\n"
-            f"Оба игрока расставили корабли. Сражение идёт в <b>ЛС с ботом</b>!"
-        ),
-        None
+        _format_bs_chat_board_text(game, "⚔️ Флоты расставлены! Бой начинается!"),
+        _bs_chat_battle_kb(game_id, game)
     )
 
-    for pkey in ("p1", "p2"):
-        enemy_key = "p2" if pkey == "p1" else "p1"
-        turn_hint = "🟢 <b>Твой ход!</b> Нажми на клетку поля соперника:" if game["turn"] == pkey else f"⏳ Ходит <b>{game['p1']['name']}</b>. Жди..."
-        text = (
-            f"🔥 <b>Морской бой 5×5 — Сражение!</b>\n"
-            f"Противник: <b>{game[enemy_key]['name']}</b>\n"
-            f"{turn_hint}\n\n"
-            f"<b>Твой флот:</b>\n{_bs_own_grid_text(game[pkey])}"
-        )
-        kb = _bs_dm_battle_kb(game_id, game, pkey)
-        if game[pkey].get("dm_msg_id"):
-            await _safe_edit(bot, None, game[pkey]["id"], game[pkey]["dm_msg_id"], text, kb)
-        else:
-            sent = await bot.send_message(game[pkey]["id"], text, reply_markup=kb, parse_mode="HTML")
-            game[pkey]["dm_msg_id"] = sent.message_id
+
+@games_router.message(CommandStart(deep_link=True))
+async def cmd_bs_dm_deeplink(message: Message):
+    """Перехватывает переход по кнопке /start bs_<game_id> в ЛС с ботом."""
+    parts = (message.text or "").split(maxsplit=1)
+    payload = parts[1].strip() if len(parts) > 1 else ""
+    if payload.startswith("bs_"):
+        await handle_bs_dm_start(message, payload)
 
 
 async def handle_bs_dm_start(message: Message, payload: str) -> bool:
@@ -408,7 +458,7 @@ async def handle_bs_dm_start(message: Message, payload: str) -> bool:
         return True
 
     if game["phase"] == "battle":
-        await message.answer("⚔️ Бой уже идёт! Смотри игровое поле выше.")
+        await message.answer("⚔️ Бой уже идёт в общем чате! Возвращайся туда и стреляй по полю.")
         return True
 
     game[pkey]["dm_opened"] = True
@@ -449,8 +499,12 @@ async def cb_bs_join(callback: CallbackQuery):
 
 @games_router.callback_query(F.data.startswith("bsset_"))
 async def cb_bs_set(callback: CallbackQuery):
-    _, game_id, idx_s = callback.data.split("_")
-    idx = int(idx_s)
+    parts = callback.data.split("_")
+    if len(parts) < 3:
+        await callback.answer()
+        return
+    game_id = "_".join(parts[1:-1])
+    idx = int(parts[-1])
     game = bs_games.get(game_id)
     if not game or game["phase"] != "setup":
         await callback.answer("Расстановка уже завершена.")
@@ -542,15 +596,20 @@ async def cb_bs_ready(callback: CallbackQuery):
     await callback.answer("Флот подтверждён!")
 
     if game["p1"]["ready"] and game["p2"]["id"] is not None and game["p2"]["ready"]:
-        await _start_bs_battle_in_dms(callback.bot, game_id)
+        await _start_bs_battle_in_chat(callback.bot, game_id)
     else:
         await _update_bs_lobby_msg(callback.bot, game)
 
 
 @games_router.callback_query(F.data.startswith("bsshot_"))
 async def cb_bs_shot(callback: CallbackQuery):
-    _, game_id, idx_s = callback.data.split("_")
-    idx = int(idx_s)
+    parts = callback.data.split("_")
+    if len(parts) < 3:
+        await callback.answer()
+        return
+    game_id = "_".join(parts[1:-1])
+    idx = int(parts[-1])
+
     game = bs_games.get(game_id)
     if not game or game["phase"] != "battle":
         await callback.answer("Бой уже окончен.", show_alert=True)
@@ -561,11 +620,11 @@ async def cb_bs_shot(callback: CallbackQuery):
     target = "p2" if shooter == "p1" else "p1"
 
     if uid != game[shooter]["id"]:
-        await callback.answer("Сейчас не твой выстрел! Жди ход соперника.", show_alert=True)
+        await callback.answer(f"Сейчас стреляет {game[shooter]['name']}!", show_alert=True)
         return
 
     if idx in game[target]["hits"]:
-        await callback.answer("Сюда уже стреляли!")
+        await callback.answer("В эту клетку уже стреляли!")
         return
 
     game[target]["hits"].add(idx)
@@ -576,25 +635,17 @@ async def cb_bs_shot(callback: CallbackQuery):
         winner_name = game[shooter]["name"]
         loser_name = game[target]["name"]
 
-        for pkey in ("p1", "p2"):
-            enemy_key = "p2" if pkey == "p1" else "p1"
-            is_win = pkey == shooter
-            res_title = "🏆 <b>ПОБЕДА! Ты потопил весь флот соперника!</b>" if is_win else f"💀 <b>ПОРАЖЕНИЕ! Победил {winner_name}.</b>"
-            end_text = (
-                f"⚓️ <b>Морской бой 5×5 — Финал</b>\n\n"
-                f"{res_title}\n\n"
-                f"<b>Твой флот:</b>\n{_bs_own_grid_text(game[pkey])}\n\n"
-                f"<b>Флот {game[enemy_key]['name']}:</b>\n{_bs_own_grid_text(game[enemy_key])}"
-            )
-            if game[pkey].get("dm_msg_id"):
-                await _safe_edit(callback.bot, None, game[pkey]["id"], game[pkey]["dm_msg_id"], end_text, None)
-
         await _safe_edit(
             callback.bot,
             game["conn_id"],
             game["chat_id"],
             game["lobby_msg_id"],
-            f"🏆 <b>Морской бой окончен!</b>\n\nПобедил <b>{winner_name}</b> (повержен: {loser_name})!",
+            (
+                f"🏆 <b>Морской бой окончен!</b>\n\n"
+                f"Победил <b>{winner_name}</b> (повержен: <b>{loser_name}</b>)!\n\n"
+                f"<b>Флот {game['p1']['name']}:</b>\n{_bs_own_grid_text(game['p1'])}\n\n"
+                f"<b>Флот {game['p2']['name']}:</b>\n{_bs_own_grid_text(game['p2'])}"
+            ),
             None
         )
 
@@ -607,27 +658,21 @@ async def cb_bs_shot(callback: CallbackQuery):
     if not is_hit:
         game["turn"] = target
 
-    next_shooter = game["turn"]
     last_actor = game[shooter]["name"]
-    event_line = f"💥 <b>{last_actor} попал!</b> Дополнительный выстрел!" if is_hit else f"💦 <b>{last_actor} промахнулся!</b> Переход хода."
+    event_line = (
+        f"💥 <b>{last_actor} попал!</b> Дополнительный выстрел!"
+        if is_hit
+        else f"💦 <b>{last_actor} промахнулся!</b> Переход хода."
+    )
 
-    for pkey in ("p1", "p2"):
-        enemy_key = "p2" if pkey == "p1" else "p1"
-        turn_hint = (
-            "🟢 <b>Твой ход!</b> Выбери клетку на поле соперника:"
-            if next_shooter == pkey
-            else f"⏳ Сейчас стреляет <b>{game[next_shooter]['name']}</b>..."
-        )
-        dm_text = (
-            f"⚓️ <b>Морской бой 5×5</b>\n"
-            f"{event_line}\n"
-            f"{turn_hint}\n\n"
-            f"<b>Твой флот:</b>\n{_bs_own_grid_text(game[pkey])}"
-        )
-        kb = _bs_dm_battle_kb(game_id, game, pkey)
-        if game[pkey].get("dm_msg_id"):
-            await _safe_edit(callback.bot, None, game[pkey]["id"], game[pkey]["dm_msg_id"], dm_text, kb)
-
+    await _safe_edit(
+        callback.bot,
+        game["conn_id"],
+        game["chat_id"],
+        game["lobby_msg_id"],
+        _format_bs_chat_board_text(game, event_line),
+        _bs_chat_battle_kb(game_id, game)
+    )
     await callback.answer("Попал! 💥" if is_hit else "Мимо 💦")
 
 
@@ -776,17 +821,7 @@ async def cb_dice(callback: CallbackQuery):
 
     conn_id = callback.message.business_connection_id
     try:
-        if conn_id:
-            dice_msg = await callback.bot.send_dice(
-                business_connection_id=conn_id,
-                chat_id=chat_id,
-                emoji="🎲"
-            )
-        else:
-            dice_msg = await callback.bot.send_dice(
-                chat_id=chat_id,
-                emoji="🎲"
-            )
+        dice_msg = await _safe_send_dice(callback.bot, conn_id, chat_id, "🎲")
         val = dice_msg.dice.value if dice_msg.dice else random.randint(1, 6)
         await asyncio.sleep(3.2)
     except Exception:
@@ -820,7 +855,6 @@ async def cb_dice(callback: CallbackQuery):
         )
         return
 
-    # Ход второго игрока — завершение круга
     game["p2_score"] += val
     p1n = game["p1_name"]
     p2n = game["p2_name"]
@@ -871,7 +905,241 @@ async def cb_dice(callback: CallbackQuery):
 
 
 # =====================================================================
-# 5. КАМЕНЬ-НОЖНИЦЫ-БУМАГА (.rps)
+# 5. БАСКЕТБОЛ (.bb / .basket) — ЭМОДЗИ 🏀, ПОПАДАНИЕ = +1 ОЧКО, ИГРА ДО 5
+# =====================================================================
+TARGET_BASKET_SCORE = 5
+
+
+@games_router.callback_query(F.data.startswith("basket_"))
+async def cb_basket(callback: CallbackQuery):
+    chat_id = int(callback.data.split("_")[1])
+    game = basket_games.get(chat_id)
+    if not game:
+        await callback.answer("Игра в баскетбол завершена.", show_alert=True)
+        return
+
+    if game.get("throwing"):
+        await callback.answer("Мяч уже летит в кольцо...")
+        return
+
+    uid = callback.from_user.id
+    uname = callback.from_user.full_name
+
+    if game["turn"] == "p1":
+        if uid != game["p1_id"]:
+            await callback.answer(f"Сейчас бросает {game['p1_name']}!", show_alert=True)
+            return
+        active_key = "p1"
+    else:
+        if game["p2_id"] is None:
+            if uid == game["p1_id"]:
+                await callback.answer("Ждём бросок соперника!", show_alert=True)
+                return
+            game["p2_id"] = uid
+            game["p2_name"] = uname
+        elif uid != game["p2_id"]:
+            await callback.answer(f"Сейчас бросает {game['p2_name']}!", show_alert=True)
+            return
+        active_key = "p2"
+
+    game["throwing"] = True
+    await callback.answer("Бросок в кольцо 🏀...")
+
+    conn_id = callback.message.business_connection_id
+    try:
+        dice_msg = await _safe_send_dice(callback.bot, conn_id, chat_id, "🏀")
+        val = dice_msg.dice.value if dice_msg.dice else random.randint(1, 5)
+        await asyncio.sleep(3.5)
+    except Exception:
+        val = random.randint(1, 5)
+
+    game["throwing"] = False
+    if chat_id not in basket_games:
+        return
+
+    # В Telegram для 🏀 значения 4 и 5 означают точное попадание в кольцо
+    scored = val in (4, 5)
+    if scored:
+        game[f"{active_key}_score"] += 1
+
+    p1n = game["p1_name"]
+    p2n = game["p2_name"] or "Соперник"
+    s1 = game["p1_score"]
+    s2 = game["p2_score"]
+    actor_name = p1n if active_key == "p1" else p2n
+    shot_line = (
+        f"🔥 <b>{actor_name}</b> забросил мяч в кольцо! (<b>+1 очко</b>)"
+        if scored
+        else f"💨 <b>{actor_name}</b> промахнулся мимо кольца (<b>0 очков</b>)."
+    )
+
+    if s1 >= TARGET_BASKET_SCORE or s2 >= TARGET_BASKET_SCORE:
+        winner = p1n if s1 >= TARGET_BASKET_SCORE else p2n
+        del basket_games[chat_id]
+        await _safe_edit(
+            callback.bot,
+            conn_id,
+            chat_id,
+            callback.message.message_id,
+            (
+                f"🏀 <b>Баскетбол — Финал!</b>\n\n"
+                f"{shot_line}\n"
+                f"📊 Итоговый счёт: <b>{p1n}</b> {s1} : {s2} <b>{p2n}</b>\n\n"
+                f"🏆 Победил <b>{winner}</b> (первым набрал {TARGET_BASKET_SCORE} очков)!"
+            ),
+            None
+        )
+        return
+
+    game["turn"] = "p2" if active_key == "p1" else "p1"
+    next_name = p1n if game["turn"] == "p1" else p2n
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🏀 Бросить мяч", callback_data=f"basket_{chat_id}")]
+    ])
+    await _safe_edit(
+        callback.bot,
+        conn_id,
+        chat_id,
+        callback.message.message_id,
+        (
+            f"🏀 <b>Баскетбол (до {TARGET_BASKET_SCORE} очков)</b>\n\n"
+            f"{shot_line}\n"
+            f"📊 Счёт: <b>{p1n}</b> {s1} : {s2} <b>{p2n}</b>\n\n"
+            f"Следующим бросает: <b>{next_name}</b>"
+        ),
+        kb
+    )
+
+
+# =====================================================================
+# 6. БОУЛИНГ / КЕГЛИ (.bw / .bowl) — ЭМОДЗИ 🎳, СТРАЙК = +5 БАЛЛОВ
+# =====================================================================
+BOWL_ROUNDS = 3
+# Соответствие значения Telegram 🎳 (1..6) количеству сбитых кеглей
+_BOWL_PINS_MAP = {
+    1: 0,  # желоб (мимо)
+    2: 1,  # 1 кегля
+    3: 3,  # 3 кегли
+    4: 4,  # 4 кегли
+    5: 5,  # 5 кеглей
+    6: 6,  # СТРАЙК (все 6 кеглей)
+}
+
+
+@games_router.callback_query(F.data.startswith("bowl_"))
+async def cb_bowl(callback: CallbackQuery):
+    chat_id = int(callback.data.split("_")[1])
+    game = bowling_games.get(chat_id)
+    if not game:
+        await callback.answer("Игра в боулинг завершена.", show_alert=True)
+        return
+
+    if game.get("rolling"):
+        await callback.answer("Шар уже катится по дорожке...")
+        return
+
+    uid = callback.from_user.id
+    uname = callback.from_user.full_name
+
+    if game["turn"] == "p1":
+        if uid != game["p1_id"]:
+            await callback.answer(f"Сейчас бросает {game['p1_name']}!", show_alert=True)
+            return
+        active_key = "p1"
+    else:
+        if game["p2_id"] is None:
+            if uid == game["p1_id"]:
+                await callback.answer("Ждём бросок соперника!", show_alert=True)
+                return
+            game["p2_id"] = uid
+            game["p2_name"] = uname
+        elif uid != game["p2_id"]:
+            await callback.answer(f"Сейчас бросает {game['p2_name']}!", show_alert=True)
+            return
+        active_key = "p2"
+
+    game["rolling"] = True
+    await callback.answer("Катим шар 🎳...")
+
+    conn_id = callback.message.business_connection_id
+    try:
+        dice_msg = await _safe_send_dice(callback.bot, conn_id, chat_id, "🎳")
+        val = dice_msg.dice.value if dice_msg.dice else random.randint(1, 6)
+        await asyncio.sleep(3.5)
+    except Exception:
+        val = random.randint(1, 6)
+
+    game["rolling"] = False
+    if chat_id not in bowling_games:
+        return
+
+    pins = _BOWL_PINS_MAP.get(val, 0)
+    is_strike = (val == 6)
+    gained = 5 if is_strike else pins
+
+    game[f"{active_key}_score"] += gained
+    game[f"{active_key}_throws"] += 1
+
+    p1n = game["p1_name"]
+    p2n = game["p2_name"] or "Соперник"
+    s1 = game["p1_score"]
+    s2 = game["p2_score"]
+    actor_name = p1n if active_key == "p1" else p2n
+
+    if is_strike:
+        throw_line = f"🔥 <b>СТРАЙК!!</b> <b>{actor_name}</b> сбил все кегли и получил <b>+5 баллов</b>!"
+    elif pins == 0:
+        throw_line = f"💨 Шар ушёл в желоб! <b>{actor_name}</b> сбил 0 кеглей (<b>0 баллов</b>)."
+    else:
+        throw_line = f"🎳 <b>{actor_name}</b> сбил кеглей: <b>{pins}</b> (<b>+{gained} балл.</b>)!"
+
+    if game["p1_throws"] >= BOWL_ROUNDS and game["p2_throws"] >= BOWL_ROUNDS:
+        if s1 > s2:
+            res_line = f"🏆 Победил <b>{p1n}</b> со счётом <b>{s1} : {s2}</b>!"
+        elif s2 > s1:
+            res_line = f"🏆 Победил <b>{p2n}</b> со счётом <b>{s2} : {s1}</b>!"
+        else:
+            res_line = f"🤝 Боевая ничья <b>{s1} : {s2}</b>!"
+
+        del bowling_games[chat_id]
+        await _safe_edit(
+            callback.bot,
+            conn_id,
+            chat_id,
+            callback.message.message_id,
+            (
+                f"🎳 <b>Боулинг — Финал ({BOWL_ROUNDS} раунда)!</b>\n\n"
+                f"{throw_line}\n"
+                f"📊 Итоговый счёт: <b>{p1n}</b> {s1} : {s2} <b>{p2n}</b>\n\n"
+                f"{res_line}"
+            ),
+            None
+        )
+        return
+
+    game["turn"] = "p2" if active_key == "p1" else "p1"
+    next_name = p1n if game["turn"] == "p1" else p2n
+    cur_round = min(BOWL_ROUNDS, max(game["p1_throws"], game["p2_throws"]) + (1 if game["turn"] == "p1" else 0))
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎳 Бросить шар", callback_data=f"bowl_{chat_id}")]
+    ])
+    await _safe_edit(
+        callback.bot,
+        conn_id,
+        chat_id,
+        callback.message.message_id,
+        (
+            f"🎳 <b>Боулинг (Раунд {cur_round}/{BOWL_ROUNDS} | Страйк = +5 баллов)</b>\n\n"
+            f"{throw_line}\n"
+            f"📊 Счёт: <b>{p1n}</b> {s1} : {s2} <b>{p2n}</b>\n\n"
+            f"Следующим бросает: <b>{next_name}</b>"
+        ),
+        kb
+    )
+
+
+# =====================================================================
+# 7. КАМЕНЬ-НОЖНИЦЫ-БУМАГА (.rps)
 # =====================================================================
 @games_router.callback_query(F.data.startswith("rps_"))
 async def cb_rps(callback: CallbackQuery):
@@ -931,7 +1199,7 @@ async def cb_rps(callback: CallbackQuery):
 
 
 # =====================================================================
-# 6. МОНЕТКА (.or)
+# 8. МОНЕТКА (.or)
 # =====================================================================
 @games_router.callback_query(F.data.startswith("coin_"))
 async def cb_coin(callback: CallbackQuery):
@@ -964,7 +1232,7 @@ async def cb_coin(callback: CallbackQuery):
 
 
 # =====================================================================
-# 7. ВАЛИДАЦИЯ СЛОВ ДЛЯ ИГРЫ .w (БЕЗ ПРЕДЛОГОВ И СМЕШИВАНИЯ ЯЗЫКОВ)
+# 9. ПРОВЕРКА СЛОВ В ИГРЕ .w ЧЕРЕЗ ИИ / llmf (СЛОВАРНЫЙ КОНТРОЛЬ)
 # =====================================================================
 _RU_WORD_RE = re.compile(r"^[а-яё]+(?:-[а-яё]+)?$")
 _EN_WORD_RE = re.compile(r"^[a-z]+(?:-[a-z]+)?$")
@@ -972,17 +1240,136 @@ _RU_VOWELS = set("аеёиоуыэюя")
 _EN_VOWELS = set("aeiouy")
 
 
+def _call_llmf_word_check_sync(prompt: str) -> str | None:
+    if llmf is None:
+        return None
+    try:
+        msgs = [
+            {"role": "system", "content": "Ты строгий орфографический словарь. Отвечай строго одним словом: YES или NO."},
+            {"role": "user", "content": prompt},
+        ]
+        if hasattr(llmf, "chat"):
+            try:
+                res = llmf.chat(msgs, max_tokens=8)
+            except TypeError:
+                res = llmf.chat(msgs)
+            if isinstance(res, str) and res.strip():
+                return res.strip()
+            if isinstance(res, dict):
+                txt = res.get("content") or res.get("text") or res.get("response")
+                if txt:
+                    return str(txt).strip()
+        if hasattr(llmf, "Client"):
+            client = llmf.Client()
+            if hasattr(client, "chat"):
+                try:
+                    res = client.chat(msgs, max_tokens=8)
+                except TypeError:
+                    res = client.chat(msgs)
+                if isinstance(res, str) and res.strip():
+                    return res.strip()
+                if isinstance(res, dict):
+                    txt = res.get("content") or res.get("text") or res.get("response")
+                    if txt:
+                        return str(txt).strip()
+        if hasattr(llmf, "generate"):
+            try:
+                res = llmf.generate(prompt, max_tokens=8)
+            except TypeError:
+                res = llmf.generate(prompt)
+            if res:
+                return str(res).strip()
+    except Exception as e:
+        logging.warning(f"llmf word check error: {e}")
+    return None
+
+
+async def _check_word_exists_ai(word: str, lang: str) -> bool:
+    """
+    Проверяет через ИИ (Groq/OpenAI-совместимый API или llmf), что слово реально существует
+    в русском/английском языке и не является абракадаброй вроде «ато» или «арарпв».
+    """
+    cache_key = (lang, word)
+    if cache_key in word_valid_cache:
+        return word_valid_cache[cache_key]
+
+    lang_name = "русском" if lang == "ru" else "английском"
+    prompt = (
+        f"Существует ли в {lang_name} языке реальное словарное слово «{word}» "
+        f"(существительное, глагол, прилагательное или наречие; НЕ абракадабра, НЕ опечатка, НЕ набор букв, НЕ предлог)? "
+        f"Ответь строго одним словом: YES или NO."
+    )
+
+    raw_answer: str | None = None
+
+    api_key = (
+        os.getenv("AI_API_KEY")
+        or os.getenv("GROQ_API_KEY")
+        or os.getenv("OPENROUTER_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or ""
+    ).strip()
+
+    if api_key:
+        is_groq = api_key.startswith("gsk_")
+        base_url = os.getenv(
+            "AI_BASE_URL",
+            "https://api.groq.com/openai/v1" if is_groq else "https://openrouter.ai/api/v1"
+        ).strip().rstrip("/")
+        model = os.getenv(
+            "AI_MODEL",
+            "llama-3.1-8b-instant" if is_groq else "google/gemini-2.0-flash-lite-preview-02-05:free"
+        ).strip()
+
+        url = f"{base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "Ты строгий орфографический словарь. Отвечай строго одним словом: YES или NO."},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": 8,
+            "temperature": 0.0,
+        }
+        try:
+            timeout = aiohttp.ClientTimeout(total=12)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json=payload, headers=headers) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        choices = data.get("choices") or []
+                        if choices:
+                            raw_answer = (choices[0].get("message", {}).get("content") or "").strip()
+        except Exception as e:
+            logging.warning(f"API проверка слова '{word}' не удалась: {e}")
+
+    if not raw_answer and llmf is not None:
+        try:
+            raw_answer = await asyncio.wait_for(
+                asyncio.to_thread(_call_llmf_word_check_sync, prompt),
+                timeout=8.0
+            )
+        except Exception:
+            raw_answer = None
+
+    if raw_answer:
+        ans_up = raw_answer.upper()
+        is_valid = ("YES" in ans_up or "ДА" in ans_up) and ("NO" not in ans_up and "НЕТ" not in ans_up)
+        word_valid_cache[cache_key] = is_valid
+        return is_valid
+
+    # Если оба ИИ недоступны — базовый анти-мусор фильтр (повторы букв, отсутствие гласных/согласных)
+    if re.search(r"(.)\1\1", word):
+        return False
+    return True
+
+
 def _validate_word_entry(raw_text: str, lang: str | None) -> tuple[bool, str, str | None]:
-    """
-    Возвращает (ok, clean_word_or_error_msg, detected_lang).
-    Запрещает фразы из нескольких слов, предлоги/союзы, смешивание кириллицы/латиницы
-    и бессмысленные наборы согласных без гласных.
-    """
     stripped = raw_text.strip().lower()
     if not stripped or " " in stripped:
         return False, "", None
 
-    # Убираем крайние знаки препинания (точку, запятую, !, ?)
     word = stripped.strip(".,!?;:\"'()[]«»")
     if len(word) < 3:
         return False, "❌ Слово должно состоять минимум из <b>3 букв</b> (предлоги и союзы не считаются).", None
@@ -1000,7 +1387,7 @@ def _validate_word_entry(raw_text: str, lang: str | None) -> tuple[bool, str, st
         return False, f"❌ Игра идёт на <b>{lang_label}</b> языке! Нельзя переключать язык посреди игры.", None
 
     if word in STOP_WORDS:
-        return False, f"❌ «<b>{word}</b>» — это предлог, союз или местоимение. Назови полноценное слово!", None
+        return False, f"❌ «<b>{word}</b>» — это предлог, союз, местоимение или несуществующее слово. Назови нормальное слово!", None
 
     vowels = _RU_VOWELS if detected == "ru" else _EN_VOWELS
     if not any(ch in vowels for ch in word):
@@ -1010,7 +1397,7 @@ def _validate_word_entry(raw_text: str, lang: str | None) -> tuple[bool, str, st
 
 
 # =====================================================================
-# 8. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .s, .w, .duel, .b, .rps, .or)
+# 10. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .s, .w, .duel, .b, .bb, .bw, .rps, .or)
 # =====================================================================
 async def handle_game_text(message: Message, owner_id: int) -> bool:
     chat_id = message.chat.id
@@ -1019,7 +1406,6 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
     text = (message.text or "").strip()
     text_lower = text.lower()
 
-    # Команды запуска игр (от владельца)
     if user_id == owner_id:
         if text_lower == ".x":
             await _safe_delete_msg(message)
@@ -1068,8 +1454,8 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
                 f"⚓️ <b>Морской бой 5×5</b>\n\n"
                 f"• <b>{user_name}</b>: {p1_status}\n"
                 f"• Игрок 2: <i>ожидаем входа...</i>\n\n"
-                f"👉 Оба игрока должны зайти в <b>ЛС с ботом</b> для скрытого выбора клеточек. "
-                f"Когда оба расставят корабли, игра начнётся прямо в ЛС!",
+                f"👉 Оба игрока заходят в <b>ЛС с ботом</b> для скрытой расстановки {BS_SHIPS} кораблей. "
+                f"После нажатия «✅ Готово» обоими игроками бой вернётся прямо сюда в чат!",
                 reply_markup=kb,
                 parse_mode="HTML"
             )
@@ -1087,7 +1473,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             }
             await message.answer(
                 "🔤 <b>Игра в слова запущена!</b>\n\n"
-                "Напишите первое слово в чат (от 3 букв, без предлогов и союзов). "
+                "Напишите первое слово в чат (от 3 букв, только реально существующие слова — проверяются через ИИ). "
                 "Язык первого слова фиксируется на всю партию.\n"
                 "Остановить игру: <code>.w stop</code>",
                 parse_mode="HTML"
@@ -1150,6 +1536,56 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             )
             return True
 
+        if text_lower in (".bb", ".basket", ".basketball"):
+            await _safe_delete_msg(message)
+            basket_games[chat_id] = {
+                "p1_id": user_id,
+                "p1_name": user_name,
+                "p2_id": None,
+                "p2_name": None,
+                "p1_score": 0,
+                "p2_score": 0,
+                "turn": "p1",
+                "throwing": False
+            }
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🏀 Бросить мяч", callback_data=f"basket_{chat_id}")]
+            ])
+            await message.answer(
+                f"🏀 <b>Баскетбол (до {TARGET_BASKET_SCORE} очков)</b>\n\n"
+                f"Кидайте мяч по очереди — каждое попадание в кольцо даёт <b>+1 очко</b>!\n"
+                f"Первым бросает: <b>{user_name}</b>",
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
+            return True
+
+        if text_lower in (".bw", ".bowl", ".bowling"):
+            await _safe_delete_msg(message)
+            bowling_games[chat_id] = {
+                "p1_id": user_id,
+                "p1_name": user_name,
+                "p2_id": None,
+                "p2_name": None,
+                "p1_score": 0,
+                "p2_score": 0,
+                "p1_throws": 0,
+                "p2_throws": 0,
+                "turn": "p1",
+                "rolling": False
+            }
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🎳 Бросить шар", callback_data=f"bowl_{chat_id}")]
+            ])
+            await message.answer(
+                f"🎳 <b>Боулинг ({BOWL_ROUNDS} раунда)</b>\n\n"
+                f"Сколько кеглей сбил — столько очков получил, а за <b>СТРАЙК = +5 баллов</b>!\n"
+                f"Первым бросает: <b>{user_name}</b>",
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
+            return True
+
         if text_lower == ".rps":
             await _safe_delete_msg(message)
             rps_games[chat_id] = {"moves": {}, "names": {}}
@@ -1183,7 +1619,6 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
     if chat_id in word_games and text and not text_lower.startswith("."):
         w_game = word_games[chat_id]
 
-        # Игнорируем многословные фразы из обычной переписки
         if " " in text.strip():
             return False
 
@@ -1208,6 +1643,15 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
         if req_char and clean_word[0] != req_char:
             await message.answer(
                 f"❌ Слово должно начинаться на букву <b>«{req_char.upper()}»</b>!",
+                parse_mode="HTML"
+            )
+            return True
+
+        # Проверка существования слова через ИИ / llmf
+        exists_in_dict = await _check_word_exists_ai(clean_word, detected_lang)
+        if not exists_in_dict:
+            await message.answer(
+                f"❌ Слова «<b>{clean_word}</b>» не существует в словаре! Назови настоящее слово.",
                 parse_mode="HTML"
             )
             return True
