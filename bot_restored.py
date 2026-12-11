@@ -37,22 +37,44 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не задан!")
 
-AI_API_KEY = os.getenv("AI_API_KEY") or os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-AI_BASE_URL = os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1")
-FAST_AI_MODELS = [
-    os.getenv("AI_MODEL", "google/gemini-2.0-flash-lite-preview-02-05:free"),
-    "google/gemma-3-27b-it:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "openrouter/free",
-]
+AI_API_KEY = (
+    os.getenv("AI_API_KEY")
+    or os.getenv("GROQ_API_KEY")
+    or os.getenv("OPENROUTER_API_KEY")
+    or os.getenv("OPENAI_API_KEY")
+    or ""
+).strip()
+
+_is_groq = AI_API_KEY.startswith("gsk_")
+AI_BASE_URL = os.getenv(
+    "AI_BASE_URL",
+    "https://api.groq.com/openai/v1" if _is_groq else "https://openrouter.ai/api/v1"
+).strip()
+
+if _is_groq:
+    _env_model = os.getenv("AI_MODEL", "").strip()
+    FAST_AI_MODELS = [
+        m for m in [
+            _env_model,
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "openai/gpt-oss-20b",
+        ] if m
+    ]
+else:
+    FAST_AI_MODELS = [
+        os.getenv("AI_MODEL", "google/gemini-2.0-flash-lite-preview-02-05:free"),
+        "google/gemma-3-27b-it:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "openrouter/free",
+    ]
+
 DB_PATH = os.getenv("DB_PATH", "secretary_bot.db")
 
-# Настройки тарифа и триала
-TRIAL_SECONDS = 5 * 86400       # 5 дней бесплатного теста
-SUB_PRICE_STARS = 1            # 20 Telegram Stars за месяц
-SUB_PERIOD_SECONDS = 30 * 86400 # 30 дней
+TRIAL_SECONDS = 5 * 86400
+SUB_PRICE_STARS = 20
+SUB_PERIOD_SECONDS = 30 * 86400
 
-# Необязательный список бесплатных админов через запятую в env (например: ADMIN_IDS="12345,67890")
 ADMIN_IDS = {
     int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()
 }
@@ -64,7 +86,6 @@ dp.include_router(games_router)
 dp.include_router(router)
 
 
-# --- SQLite база данных ---
 def init_db():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     cur = conn.cursor()
@@ -172,7 +193,6 @@ async def db_fetchone(query: str, params: tuple = ()):
         return await asyncio.to_thread(_run)
 
 
-# --- Справочник категорий и команд для интерактивного меню в боте ---
 COMMAND_CATEGORIES = {
     "main": {
         "title": "⚙️ Основные и ИИ",
@@ -375,7 +395,6 @@ PERSONAS = {
 PERSONA_ORDER = ["default", "anime", "strict", "musk"]
 
 
-# --- Состояния в памяти ---
 muted_chats = {}
 business_owners = {}
 troll_mode = {}
@@ -594,7 +613,6 @@ def format_duration(seconds: int) -> str:
     return f"{seconds} сек."
 
 
-# --- Фоновая задача автоудаления ---
 async def autodelete_worker(bot_instance: Bot):
     while True:
         await asyncio.sleep(5)
@@ -631,7 +649,6 @@ async def autodelete_worker(bot_instance: Bot):
             logging.error(f"Ошибка в фоновом воркере автоудаления: {e}")
 
 
-# --- Помощники Telegram API ---
 async def get_owner_id(bot_instance: Bot, conn_id: str) -> int | None:
     if conn_id in business_owners:
         return business_owners[conn_id]
@@ -670,7 +687,6 @@ def make_heart_text(text: str) -> str:
     return f"{heart}\n\n{text}"
 
 
-# --- Стикер-цитата (.q): Playwright основной, Pillow fallback ---
 def render_quote_pillow_fallback(author: str, quote_text: str) -> bytes:
     width, height = 512, 340
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -831,7 +847,6 @@ async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | N
         return render_quote_pillow_fallback(author, quote_text)
 
 
-# --- Быстрый вызов нейросети с коротким промптом и жёстким таймаутом ---
 BLITZ_AI_SYSTEM_PROMPT = (
     "Ты супер-быстрый помощник в чате. Отвечай МАКСИМАЛЬНО коротко, прямо и без воды — в идеале 1–5 слов "
     "или одно короткое предложение. Не расписывай теорию, не делай вступлений и длинных списков.\n"
@@ -848,7 +863,6 @@ def _call_llmf_sync(messages: list[dict], max_tokens: int = 80) -> str | None:
     if llmf is None:
         return None
     try:
-        # Ужимаем контекст для локального/бесплатного llmf, чтобы не уходил в длинную генерацию
         compact_msgs = [messages[0]] + messages[-2:] if len(messages) > 3 else messages
         if hasattr(llmf, "chat"):
             try:
@@ -890,7 +904,6 @@ def _call_llmf_sync(messages: list[dict], max_tokens: int = 80) -> str | None:
 async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> str | None:
     global cached_fast_model
 
-    # 1. Быстрая модель OpenRouter (таймаут 7 сек)
     if AI_API_KEY:
         url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
         headers = {"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"}
@@ -914,6 +927,8 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> s
                 try:
                     async with session.post(url, json=payload, headers=headers) as resp:
                         if resp.status != 200:
+                            err_txt = await resp.text()
+                            logging.warning(f"API {model_name} вернул {resp.status}: {err_txt[:160]}")
                             if cached_fast_model == model_name:
                                 cached_fast_model = None
                             continue
@@ -931,7 +946,6 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> s
                         cached_fast_model = None
                     continue
 
-    # 2. llmf с жёстким asyncio.wait_for на 12 секунд, чтобы не висел минуту
     if llmf is not None:
         try:
             llmf_ans = await asyncio.wait_for(
@@ -984,7 +998,6 @@ async def ask_ai_direct(question: str) -> str | None:
     return await generate_llm_response(messages, max_tokens=70)
 
 
-# --- Клавиатуры меню, категорий команд и тарифов ---
 async def build_main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -1083,7 +1096,6 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-# --- Команды в ЛС с ботом (/start, /settings, /commands, /tariffs, /pay) ---
 @router.message(Command("start", "settings", "commands", "tariffs", "pay"))
 async def cmd_start(message: Message):
     owner_id = message.from_user.id
@@ -1125,7 +1137,6 @@ async def cmd_start(message: Message):
         )
 
 
-# --- Telegram Stars оплата подписки ---
 @router.callback_query(F.data == "buy_sub_stars")
 async def handle_buy_sub_stars(callback: CallbackQuery):
     owner_id = callback.from_user.id
@@ -1161,7 +1172,6 @@ async def handle_successful_payment(message: Message):
         )
 
 
-# --- Навигация по меню, категориям команд, настройкам и тарифам ---
 @router.callback_query(
     F.data.in_({"open_main_menu", "open_settings", "cmd_cats", "open_tariffs"})
     | F.data.startswith("cat_")
@@ -1291,7 +1301,6 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     await callback.answer("Сохранено ✅")
 
 
-# --- Анимации текста ---
 async def safe_edit_text(msg: Message, text: str, parse_mode: str | None = None):
     try:
         if parse_mode:
@@ -1434,7 +1443,6 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
         logging.warning(f"Ошибка анимации {mode}: {e}")
 
 
-# --- Тематический тролль ---
 async def troll_edit_loop(bot_instance: Bot, conn_id: str, chat_id: int, msg_id: int, original_text: str, style: str):
     def transform(s: str, step: int) -> str:
         if style == "anime":
@@ -1476,7 +1484,6 @@ async def troll_edit_loop(bot_instance: Bot, conn_id: str, chat_id: int, msg_id:
             break
 
 
-# --- Безопасный инлайн-калькулятор ---
 _CALC_OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -1530,7 +1537,6 @@ def safe_eval_calc(expr: str) -> str:
         return "Ошибка"
 
 
-# --- Подключение бизнес-аккаунта ---
 @router.business_connection()
 async def on_business_connection(connection: BusinessConnection):
     owner_id = connection.user.id
@@ -1556,7 +1562,6 @@ async def on_business_connection(connection: BusinessConnection):
         logging.warning(f"Не удалось отправить меню в ЛС: {e}")
 
 
-# --- Главный обработчик бизнес-сообщений ---
 @router.business_message()
 async def handle_business_message(message: Message, bot: Bot):
     if not message.business_connection_id:
@@ -1578,7 +1583,6 @@ async def handle_business_message(message: Message, bot: Bot):
     text_lower = text.lower()
     now_ts = time.time()
 
-    # Проверка подписки / 5-дневного теста
     sub_status = await check_subscription_status(owner_id)
     if not sub_status["active"]:
         if user_id == owner_id and text_lower.startswith("."):
@@ -1596,7 +1600,6 @@ async def handle_business_message(message: Message, bot: Bot):
                     pass
         return
 
-    # Отмечаем активность владельца ТОЛЬКО если это не служебная команда .afk
     if user_id == owner_id and not text_lower.startswith(".afk"):
         last_owner_seen[owner_id] = now_ts
         afk_cur = await get_afk_status(owner_id)
@@ -1609,7 +1612,6 @@ async def handle_business_message(message: Message, bot: Bot):
                 parse_mode="HTML"
             )
 
-    # 1. Сохраняем сообщение в БД для слежки и .clear_all
     if content or message.photo or message.video or message.voice or message.sticker or message.document:
         if not content:
             if message.photo:
@@ -1632,7 +1634,6 @@ async def handle_business_message(message: Message, bot: Bot):
             (conn_id, chat_id, message.message_id, content, user_id, user_name, chat_title, now_ts)
         )
 
-    # 2. Таймер автоудаления входящих сообщений собеседника
     ttl = await get_chat_ttl(chat_id)
     if ttl > 0 and user_id != owner_id:
         await db_execute(
@@ -1640,7 +1641,6 @@ async def handle_business_message(message: Message, bot: Bot):
             (conn_id, chat_id, message.message_id, now_ts + ttl)
         )
 
-    # 3. Режим тролля
     if user_id == owner_id and chat_id in troll_mode:
         if now_ts > troll_mode[chat_id]["expires"]:
             del troll_mode[chat_id]
@@ -1649,11 +1649,9 @@ async def handle_business_message(message: Message, bot: Bot):
             asyncio.create_task(troll_edit_loop(bot, conn_id, chat_id, message.message_id, text, style))
             return
 
-    # 4. Делегируем мини-игры в отдельный модуль Minigams.py
     if await handle_game_text(message, owner_id):
         return
 
-    # 5. Команды владельца
     if user_id == owner_id:
         if text_lower == ".help":
             await safe_delete_business_msg(bot, conn_id, message.message_id)
@@ -1684,7 +1682,7 @@ async def handle_business_message(message: Message, bot: Bot):
             else:
                 await safe_edit_text(
                     wait_msg,
-                    "⚠️ ИИ не успел ответить. Проверь <code>AI_API_KEY</code> или <code>llmf</code>.",
+                    "⚠️ ИИ не успел ответить. Проверь ключ Groq в <code>AI_API_KEY</code>.",
                     parse_mode="HTML"
                 )
             return
@@ -2005,12 +2003,10 @@ async def handle_business_message(message: Message, bot: Bot):
                     asyncio.create_task(run_typing_animation(message, mode, anim_text))
                 return
 
-    # 6. Мут чужих сообщений
     if muted_chats.get(chat_id, False) and user_id != owner_id:
         await safe_delete_business_msg(bot, conn_id, message.message_id)
         return
 
-    # 7. Уведомление об AFK (раз на чат до возвращения владельца)
     afk_st = await get_afk_status(owner_id)
     if user_id != owner_id and afk_st["is_afk"] and chat_id not in afk_notified_chats:
         afk_notified_chats[chat_id] = True
@@ -2021,7 +2017,6 @@ async def handle_business_message(message: Message, bot: Bot):
             parse_mode="HTML"
         )
 
-    # 8. Автоответчик ИИ
     if user_id != owner_id and text and cfg["ai_autoreply"]:
         idle = now_ts - last_owner_seen.get(owner_id, 0)
         if afk_st["is_afk"] or idle >= cfg["ai_idle_sec"]:
@@ -2031,7 +2026,6 @@ async def handle_business_message(message: Message, bot: Bot):
                 await message.answer(f"{p_icon} {ai_reply}")
 
 
-# --- Кнопки калькулятора ---
 @router.callback_query(F.data.startswith("calc_"))
 async def handle_calc_callbacks(callback: CallbackQuery):
     try:
@@ -2072,7 +2066,6 @@ async def handle_calc_callbacks(callback: CallbackQuery):
         await callback.answer("⚠️ Ошибка калькулятора", show_alert=True)
 
 
-# --- Слежка за изменёнными сообщениями ---
 @router.edited_business_message()
 async def handle_edited_business_message(message: Message, bot: Bot):
     if not message.business_connection_id:
@@ -2124,7 +2117,6 @@ async def handle_edited_business_message(message: Message, bot: Bot):
     )
 
 
-# --- Слежка за удалёнными сообщениями ---
 @router.deleted_business_messages()
 async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: Bot):
     if not event.business_connection_id:
@@ -2177,7 +2169,6 @@ async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: 
             logging.error(f"Ошибка отправки лога удаления: {e}")
 
 
-# --- Запуск ---
 async def main():
     logging.info("Бот запущен...")
     asyncio.create_task(autodelete_worker(bot))
