@@ -16,7 +16,8 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BusinessConnection, BusinessMessagesDeleted, BufferedInputFile
+    BusinessConnection, BusinessMessagesDeleted, BufferedInputFile,
+    LabeledPrice, PreCheckoutQuery
 )
 from Minigams import games_router, handle_game_text
 
@@ -38,7 +39,6 @@ if not BOT_TOKEN:
 
 AI_API_KEY = os.getenv("AI_API_KEY") or os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
 AI_BASE_URL = os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1")
-# Только быстрые модели без длинного reasoning-размышления
 FAST_AI_MODELS = [
     os.getenv("AI_MODEL", "google/gemini-2.0-flash-lite-preview-02-05:free"),
     "google/gemma-3-27b-it:free",
@@ -46,6 +46,16 @@ FAST_AI_MODELS = [
     "openrouter/free",
 ]
 DB_PATH = os.getenv("DB_PATH", "secretary_bot.db")
+
+# Настройки тарифа и триала
+TRIAL_SECONDS = 5 * 86400       # 5 дней бесплатного теста
+SUB_PRICE_STARS = 20            # 20 Telegram Stars за месяц
+SUB_PERIOD_SECONDS = 30 * 86400 # 30 дней
+
+# Необязательный список бесплатных админов через запятую в env (например: ADMIN_IDS="12345,67890")
+ADMIN_IDS = {
+    int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()
+}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -66,13 +76,20 @@ def init_db():
             ai_autoreply INTEGER DEFAULT 0,
             ai_idle_sec INTEGER DEFAULT 60,
             ai_persona TEXT DEFAULT 'default',
-            custom_prompt TEXT DEFAULT ''
+            custom_prompt TEXT DEFAULT '',
+            trial_started_at REAL DEFAULT 0,
+            sub_until REAL DEFAULT 0
         )
     """)
-    try:
-        cur.execute("ALTER TABLE user_settings ADD COLUMN custom_prompt TEXT DEFAULT ''")
-    except Exception:
-        pass
+    for col_sql in [
+        "ALTER TABLE user_settings ADD COLUMN custom_prompt TEXT DEFAULT ''",
+        "ALTER TABLE user_settings ADD COLUMN trial_started_at REAL DEFAULT 0",
+        "ALTER TABLE user_settings ADD COLUMN sub_until REAL DEFAULT 0",
+    ]:
+        try:
+            cur.execute(col_sql)
+        except Exception:
+            pass
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS chat_autodelete (
@@ -155,38 +172,202 @@ async def db_fetchone(query: str, params: tuple = ()):
         return await asyncio.to_thread(_run)
 
 
+# --- Справочник категорий и команд для интерактивного меню в боте ---
+COMMAND_CATEGORIES = {
+    "main": {
+        "title": "⚙️ Основные и ИИ",
+        "desc": "Нейросеть, автоответчик в ЛС, AFK-режим и поиск по переписке.",
+        "commands": {
+            "ai": {
+                "btn": ".ai — Спросить ИИ",
+                "syntax": ".ai [вопрос]",
+                "desc": "Моментально отвечает на любой вопрос прямо в чате без лишней воды.",
+                "example": ".ai сколько цифр в числе пи?"
+            },
+            "autoreply": {
+                "btn": ".autoreply — Автоответчик",
+                "syntax": ".autoreply on / off",
+                "desc": "Включает или выключает ИИ-секретаря, который отвечает собеседникам, пока тебя нет.",
+                "example": ".autoreply on"
+            },
+            "prompt": {
+                "btn": ".prompt — Свой промпт",
+                "syntax": ".prompt [текст] / .prompt reset",
+                "desc": "Задаёт собственный характер или инструкцию для ИИ-автоответчика.",
+                "example": ".prompt Отвечай максимально коротко и по делу"
+            },
+            "afk": {
+                "btn": ".afk / .unafk — Отошёл",
+                "syntax": ".afk [причина]  |  .unafk",
+                "desc": "Включает статус «Отошёл». При первом сообщении собеседника бот предупредит его, а когда ты напишешь — выключит AFK.",
+                "example": ".afk ушёл спать до утра"
+            },
+            "find": {
+                "btn": ".find — Поиск по кэшу",
+                "syntax": ".find [слово]",
+                "desc": "Ищет сообщения по ключевому слову среди сохранённых сообщений текущего чата.",
+                "example": ".find пароль"
+            },
+            "stats": {
+                "btn": ".stats — Статистика чата",
+                "syntax": ".stats",
+                "desc": "Показывает количество сообщений в кэше, очередь автоудаления, статус мута, AFK и ИИ.",
+                "example": ".stats"
+            },
+        }
+    },
+    "clean": {
+        "title": "🗑 Очистка и заметки",
+        "desc": "Таймер автоудаления, зачистка чата, мут и быстрые заметки.",
+        "commands": {
+            "autodel": {
+                "btn": ".autodel — Автоудаление",
+                "syntax": ".autodel 10s / 30m / 1h / 1d / off",
+                "desc": "Автоматически удаляет входящие сообщения собеседника через заданное время.",
+                "example": ".autodel 1h"
+            },
+            "clear_all": {
+                "btn": ".clear_all — Очистить чат",
+                "syntax": ".clear_all",
+                "desc": "Очищает кэш текущего чата и удаляет все доступные боту сообщения в переписке.",
+                "example": ".clear_all"
+            },
+            "mute": {
+                "btn": ".mute / .unmute — Мут",
+                "syntax": ".mute  |  .unmute",
+                "desc": "Моментально удаляет все новые сообщения собеседника в текущем чате.",
+                "example": ".mute"
+            },
+            "note": {
+                "btn": ".note / .get — Заметки",
+                "syntax": ".note [имя] [текст]  |  .get [имя]",
+                "desc": "Сохраняет быструю текстовую заметку для этого чата и достаёт её по имени.",
+                "example": ".note карта 2200 7000 0000 0000"
+            },
+            "notes": {
+                "btn": ".notes / .delnote — Список",
+                "syntax": ".notes  |  .delnote [имя]",
+                "desc": "Показывает список всех сохранённых заметок в чате или удаляет выбранную.",
+                "example": ".notes"
+            },
+        }
+    },
+    "fun": {
+        "title": "✨ Утилиты и эффекты",
+        "desc": "Стикер-цитаты, калькулятор, анимации текста и режим тролля.",
+        "commands": {
+            "q": {
+                "btn": ".q — Стикер-цитата",
+                "syntax": ".q (в ответ на сообщение)",
+                "desc": "Делает красивый Telegram-стикер с аватаркой и текстом сообщения через Playwright.",
+                "example": "Ответь на любое сообщение текстом .q"
+            },
+            "calc": {
+                "btn": ".calc — Калькулятор",
+                "syntax": ".calc",
+                "desc": "Открывает интерактивный кнопочный калькулятор прямо в чате.",
+                "example": ".calc"
+            },
+            "anim": {
+                "btn": ".f / .hack / .wave / .love",
+                "syntax": ".f [текст] | .hack [текст] | .wave [текст] | .love [текст] | .glitch [текст]",
+                "desc": "Анимирует твоё сообщение в реальном времени: матричный набор, взлом, волна, сердца или глитч.",
+                "example": ".hack взламываю пентагон"
+            },
+            "troll": {
+                "btn": ".troll — Режим тролля",
+                "syntax": ".troll [anime / boomer / caps]",
+                "desc": "На 30 секунд автоматически искажает твои отправляемые сообщения в выбранном стиле.",
+                "example": ".troll anime"
+            },
+            "spam": {
+                "btn": ".spam — Спам с шкалой",
+                "syntax": ".spam [кол-во] [текст]",
+                "desc": "Отправляет сообщение от 1 до 50 раз с живым прогресс-баром.",
+                "example": ".spam 5 просыпайся"
+            },
+            "rand": {
+                "btn": ".roll / .choose / .l",
+                "syntax": ".roll [макс] | .choose a, b | .l [текст]",
+                "desc": "Случайное число, выбор из вариантов через запятую или текст в рамке из сердечек.",
+                "example": ".choose пицца, роллы, бургер"
+            },
+        }
+    },
+    "games": {
+        "title": "🎮 Мини-игры",
+        "desc": "Интерактивные игры на двоих прямо в личной переписке.",
+        "commands": {
+            "ttt": {
+                "btn": ".x — Крестики-нолики",
+                "syntax": ".x",
+                "desc": "Классические крестики-нолики 3×3 на инлайн-кнопках против собеседника.",
+                "example": ".x"
+            },
+            "bs": {
+                "btn": ".s — Морской бой",
+                "syntax": ".s",
+                "desc": "Морской бой 5×5 с ручной или автоматической расстановкой 4 кораблей.",
+                "example": ".s"
+            },
+            "words": {
+                "btn": ".w — Игра в слова",
+                "syntax": ".w  |  .w stop",
+                "desc": "Цепочка слов по очереди на последнюю букву предыдущего слова (с проверкой повторов).",
+                "example": ".w"
+            },
+            "duel": {
+                "btn": ".duel — Ковбойская дуэль",
+                "syntax": ".duel",
+                "desc": "Дуэль на реакцию: ждёте сигнал «ОГОНЬ!» и жмёте на курок быстрее соперника.",
+                "example": ".duel"
+            },
+            "dice": {
+                "btn": ".b — Кости (до 3 побед)",
+                "syntax": ".b",
+                "desc": "Поочерёдный бросок кубика (1–6) по раундам до 3 побед.",
+                "example": ".b"
+            },
+            "rps_or": {
+                "btn": ".rps / .or — КНБ и Монетка",
+                "syntax": ".rps  |  .or",
+                "desc": "Камень-ножницы-бумага (.rps) или подбрасывание монетки Орёл/Решка (.or).",
+                "example": ".rps"
+            },
+        }
+    }
+}
+
+
 PERSONAS = {
     "default": {
         "title": "🤖 Помощник создателя",
         "prompt": (
             "Ты ИИ-секретарь в личной переписке Telegram. Ты общаешься НЕ от лица владельца, а как его "
-            "отдельный цифровой помощник, пока владелец отошёл или не в сети. Отвечай собеседнику коротко (1–2 предложения), "
-            "спокойно, вежливо и по делу на русском языке. Не подыгрывай абсурдным, провокационным, незаконным или "
-            "жёстким темам (насилие, рабство, угрозы, криминал) — на такое отвечай нейтрально и сдержанно, что передашь "
-            "сообщение владельцу. Никогда не используй звёздочки ** или * для выделения текста, пиши чистым текстом."
+            "отдельный цифровой помощник, пока владелец отошёл или не в сети. Отвечай собеседнику максимально "
+            "коротко (1 предложение, 5–15 слов), спокойно и по делу на русском языке. "
+            "Не подыгрывай агрессии, угрозам или криминалу. Никогда не используй звёздочки ** или *."
         )
     },
     "anime": {
         "title": "🌸 Аниме",
         "prompt": (
             "Ты милый цифровой аниме-помощник владельца Telegram-аккаунта (не сам владелец). Отвечай собеседнику "
-            "на русском языке коротко, с лёгкими эмодзи 🌸✨, вежливо и без подыгрывания токсичным, криминальным или "
-            "неадекватным темам. Никогда не используй звёздочки ** или * в тексте."
+            "на русском языке очень коротко (1 предложение), с лёгкими эмодзи 🌸✨, без звёздочек ** или *."
         )
     },
     "strict": {
         "title": "⚖️ Строгий",
         "prompt": (
-            "Ты официальный цифровой секретарь владельца аккаунта (не сам владелец). Отвечай собеседнику предельно "
-            "кратко, сухо и формально на русском языке: владелец сейчас недоступен, сообщение зафиксировано. "
-            "Никаких шуток, подыгрывания провокациям и никаких звёздочек ** или * в тексте."
+            "Ты официальный цифровой секретарь владельца аккаунта (не сам владелец). Отвечай предельно "
+            "кратко и сухо (1 предложение): владелец недоступен, сообщение передано. Без звёздочек ** или *."
         )
     },
     "musk": {
         "title": "🚀 Илон Маск",
         "prompt": (
-            "Ты ИИ-ассистент владельца аккаунта в лёгком техно-стиле (не сам владелец). Отвечай собеседнику "
-            "коротко, сдержанно и по делу на русском языке, без подыгрывания сомнительным темам и без звёздочек ** или *."
+            "Ты ИИ-ассистент владельца аккаунта в лёгком техно-стиле (не сам владелец). Отвечай максимально "
+            "коротко (1 предложение) на русском языке, без звёздочек ** или *."
         )
     }
 }
@@ -202,11 +383,11 @@ calc_state = {}
 ai_history = {}
 last_owner_seen = {}
 afk_notified_chats = {}
+expired_notified_owners: dict[int, float] = {}
 cached_fast_model: str | None = None
 
 
 def clean_ai_text(raw: str) -> str:
-    # Убираем markdown-звёздочки и решётки заголовков, чтобы в Telegram не торчали **слово**
     cleaned = re.sub(r"\*{1,3}([^*\n]+?)\*{1,3}", r"\1", raw)
     cleaned = cleaned.replace("**", "").replace("__", "")
     cleaned = re.sub(r"(?m)^#{1,4}\s+", "", cleaned)
@@ -215,14 +396,15 @@ def clean_ai_text(raw: str) -> str:
 
 async def get_user_settings(owner_id: int) -> dict:
     row = await db_fetchone(
-        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt "
+        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt, trial_started_at, sub_until "
         "FROM user_settings WHERE owner_id = ?",
         (owner_id,)
     )
+    now_ts = time.time()
     if not row:
         await db_execute(
-            "INSERT OR IGNORE INTO user_settings (owner_id) VALUES (?)",
-            (owner_id,)
+            "INSERT OR IGNORE INTO user_settings (owner_id, trial_started_at, sub_until) VALUES (?, ?, 0)",
+            (owner_id, now_ts)
         )
         return {
             "notify_deleted": True,
@@ -230,8 +412,16 @@ async def get_user_settings(owner_id: int) -> dict:
             "ai_autoreply": False,
             "ai_idle_sec": 60,
             "ai_persona": "default",
-            "custom_prompt": ""
+            "custom_prompt": "",
+            "trial_started_at": now_ts,
+            "sub_until": 0.0,
         }
+
+    trial_started = float(row[6] or 0.0)
+    if trial_started <= 0:
+        trial_started = now_ts
+        await db_execute("UPDATE user_settings SET trial_started_at = ? WHERE owner_id = ?", (trial_started, owner_id))
+
     persona = row[4] if row[4] in PERSONAS else "default"
     return {
         "notify_deleted": bool(row[0]),
@@ -239,16 +429,75 @@ async def get_user_settings(owner_id: int) -> dict:
         "ai_autoreply": bool(row[2]),
         "ai_idle_sec": int(row[3]),
         "ai_persona": persona,
-        "custom_prompt": row[5] or ""
+        "custom_prompt": row[5] or "",
+        "trial_started_at": trial_started,
+        "sub_until": float(row[7] or 0.0),
     }
 
 
 async def update_user_setting(owner_id: int, field: str, value):
     await get_user_settings(owner_id)
-    allowed = {"notify_deleted", "notify_edited", "ai_autoreply", "ai_idle_sec", "ai_persona", "custom_prompt"}
+    allowed = {
+        "notify_deleted", "notify_edited", "ai_autoreply",
+        "ai_idle_sec", "ai_persona", "custom_prompt",
+        "trial_started_at", "sub_until"
+    }
     if field not in allowed:
         return
     await db_execute(f"UPDATE user_settings SET {field} = ? WHERE owner_id = ?", (value, owner_id))
+
+
+def format_time_left(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    days = sec // 86400
+    hours = (sec % 86400) // 3600
+    mins = (sec % 3600) // 60
+    if days > 0:
+        return f"{days} д. {hours} ч."
+    if hours > 0:
+        return f"{hours} ч. {mins} мин."
+    return f"{max(1, mins)} мин."
+
+
+async def check_subscription_status(owner_id: int) -> dict:
+    if owner_id in ADMIN_IDS:
+        return {"active": True, "mode": "admin", "remaining": 999 * 86400, "sub_until": 0.0}
+
+    cfg = await get_user_settings(owner_id)
+    now_ts = time.time()
+    sub_until = cfg["sub_until"]
+    trial_end = cfg["trial_started_at"] + TRIAL_SECONDS
+
+    if sub_until > now_ts:
+        return {
+            "active": True,
+            "mode": "paid",
+            "remaining": sub_until - now_ts,
+            "sub_until": sub_until,
+        }
+    if trial_end > now_ts:
+        return {
+            "active": True,
+            "mode": "trial",
+            "remaining": trial_end - now_ts,
+            "sub_until": trial_end,
+        }
+    return {
+        "active": False,
+        "mode": "expired",
+        "remaining": 0.0,
+        "sub_until": max(sub_until, trial_end),
+    }
+
+
+async def grant_subscription_days(owner_id: int, days: int = 30) -> float:
+    cfg = await get_user_settings(owner_id)
+    now_ts = time.time()
+    base = max(now_ts, cfg["sub_until"])
+    new_until = base + days * 86400
+    await update_user_setting(owner_id, "sub_until", new_until)
+    expired_notified_owners.pop(owner_id, None)
+    return new_until
 
 
 async def get_chat_ttl(chat_id: int) -> int:
@@ -421,7 +670,7 @@ def make_heart_text(text: str) -> str:
     return f"{heart}\n\n{text}"
 
 
-# --- Стикер-цитата (.q): Playwright основной, Pillow только если Chromium не найден ---
+# --- Стикер-цитата (.q): Playwright основной, Pillow fallback ---
 def render_quote_pillow_fallback(author: str, quote_text: str) -> bytes:
     width, height = 512, 340
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -467,7 +716,6 @@ def render_quote_pillow_fallback(author: str, quote_text: str) -> bytes:
 
 async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | None = None) -> bytes:
     if async_playwright is None:
-        logging.error("Пакет playwright не импортирован! Использую fallback.")
         return render_quote_pillow_fallback(author, quote_text)
 
     safe_author = html_lib.escape(author[:32])
@@ -583,13 +831,30 @@ async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | N
         return render_quote_pillow_fallback(author, quote_text)
 
 
-# --- Быстрый вызов нейросети (закреплённая быстрая модель + llmf без скачков) ---
-def _call_llmf_sync(messages: list[dict]) -> str | None:
+# --- Быстрый вызов нейросети с коротким промптом и жёстким таймаутом ---
+BLITZ_AI_SYSTEM_PROMPT = (
+    "Ты супер-быстрый помощник в чате. Отвечай МАКСИМАЛЬНО коротко, прямо и без воды — в идеале 1–5 слов "
+    "или одно короткое предложение. Не расписывай теорию, не делай вступлений и длинных списков.\n"
+    "Примеры идеальных ответов:\n"
+    "- Вопрос: «сколько цифр в числе пи?» -> Ответ: «Бесконечно.»\n"
+    "- Вопрос: «столица Франции?» -> Ответ: «Париж.»\n"
+    "- Вопрос: «почему небо голубое?» -> Ответ: «Из-за рассеяния солнечного света в атмосфере.»\n"
+    "- Вопрос: «как дела?» -> Ответ: «Нормально, чем помочь?»\n"
+    "Пиши на русском языке, без markdown-звёздочек (** или *)."
+)
+
+
+def _call_llmf_sync(messages: list[dict], max_tokens: int = 80) -> str | None:
     if llmf is None:
         return None
     try:
+        # Ужимаем контекст для локального/бесплатного llmf, чтобы не уходил в длинную генерацию
+        compact_msgs = [messages[0]] + messages[-2:] if len(messages) > 3 else messages
         if hasattr(llmf, "chat"):
-            res = llmf.chat(messages)
+            try:
+                res = llmf.chat(compact_msgs, max_tokens=max_tokens)
+            except TypeError:
+                res = llmf.chat(compact_msgs)
             if isinstance(res, str) and res.strip():
                 return res.strip()
             if isinstance(res, dict):
@@ -599,7 +864,10 @@ def _call_llmf_sync(messages: list[dict]) -> str | None:
         if hasattr(llmf, "Client"):
             client = llmf.Client()
             if hasattr(client, "chat"):
-                res = client.chat(messages)
+                try:
+                    res = client.chat(compact_msgs, max_tokens=max_tokens)
+                except TypeError:
+                    res = client.chat(compact_msgs)
                 if isinstance(res, str) and res.strip():
                     return res.strip()
                 if isinstance(res, dict):
@@ -607,8 +875,11 @@ def _call_llmf_sync(messages: list[dict]) -> str | None:
                     if txt and str(txt).strip():
                         return str(txt).strip()
         if hasattr(llmf, "generate"):
-            joined = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
-            res = llmf.generate(joined)
+            joined = "\n".join(f"{m['role']}: {m['content']}" for m in compact_msgs)
+            try:
+                res = llmf.generate(joined, max_tokens=max_tokens)
+            except TypeError:
+                res = llmf.generate(joined)
             if res and str(res).strip():
                 return str(res).strip()
     except Exception as e:
@@ -616,10 +887,10 @@ def _call_llmf_sync(messages: list[dict]) -> str | None:
     return None
 
 
-async def generate_llm_response(messages: list[dict], max_tokens: int = 240) -> str | None:
+async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> str | None:
     global cached_fast_model
 
-    # 1. Сначала пробуем быструю закреплённую модель OpenRouter (если есть ключ)
+    # 1. Быстрая модель OpenRouter (таймаут 7 сек)
     if AI_API_KEY:
         url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
         headers = {"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"}
@@ -631,14 +902,14 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 240) -> 
             if m and m not in ordered_models:
                 ordered_models.append(m)
 
-        timeout = aiohttp.ClientTimeout(total=9)
+        timeout = aiohttp.ClientTimeout(total=7)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for model_name in ordered_models:
                 payload = {
                     "model": model_name,
                     "messages": messages,
                     "max_tokens": max_tokens,
-                    "temperature": 0.65,
+                    "temperature": 0.4,
                 }
                 try:
                     async with session.post(url, json=payload, headers=headers) as resp:
@@ -660,11 +931,17 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 240) -> 
                         cached_fast_model = None
                     continue
 
-    # 2. Если OpenRouter не настроен или недоступен — llmf
+    # 2. llmf с жёстким asyncio.wait_for на 12 секунд, чтобы не висел минуту
     if llmf is not None:
-        llmf_ans = await asyncio.to_thread(_call_llmf_sync, messages)
-        if llmf_ans:
-            return clean_ai_text(llmf_ans)
+        try:
+            llmf_ans = await asyncio.wait_for(
+                asyncio.to_thread(_call_llmf_sync, messages, max_tokens),
+                timeout=12.0
+            )
+            if llmf_ans:
+                return clean_ai_text(llmf_ans)
+        except asyncio.TimeoutError:
+            logging.warning("llmf превысил лимит 12 сек и был прерван.")
 
     return None
 
@@ -675,22 +952,21 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
     base_prompt = cfg["custom_prompt"].strip() if cfg["custom_prompt"].strip() else persona_cfg["prompt"]
 
     safety_guard = (
-        "\n\nВАЖНЫЕ ПРАВИЛА:\n"
-        "1. Ты отвечаешь СОБЕСЕДНИКУ в личном чате от имени ИИ-помощника владельца аккаунта (не пиши от лица самого владельца).\n"
-        "2. Пиши без markdown-звёздочек (** или *).\n"
-        "3. Соблюдай строгую адекватность и цензуру: не шути и не подыгрывай темам про рабство, насилие, "
-        "оскорбления, незаконные действия — на такие сообщения отвечай нейтрально: «Владелец сейчас не в сети, я передам ему ваше сообщение»."
+        "\n\nПРАВИЛА:\n"
+        "1. Отвечай собеседнику как ИИ-помощник владельца (не от лица самого владельца) максимально коротко — 1 предложение.\n"
+        "2. Без звёздочек (** или *).\n"
+        "3. На агрессию, оскорбления или незаконные темы отвечай нейтрально: «Владелец сейчас не в сети, я передам ему сообщение»."
     )
     system_prompt = base_prompt + safety_guard
 
     hist = ai_history.setdefault(chat_id, [])
-    user_entry = {"role": "user", "content": f"Собеседник ({sender_tag}) написал: {user_text}"}
+    user_entry = {"role": "user", "content": f"Собеседник ({sender_tag}): {user_text}"}
     hist.append(user_entry)
-    if len(hist) > 8:
-        hist[:] = hist[-8:]
+    if len(hist) > 6:
+        hist[:] = hist[-6:]
 
     messages = [{"role": "system", "content": system_prompt}] + hist
-    reply = await generate_llm_response(messages, max_tokens=180)
+    reply = await generate_llm_response(messages, max_tokens=80)
     if reply:
         hist.append({"role": "assistant", "content": reply})
         return reply
@@ -702,24 +978,91 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
 
 async def ask_ai_direct(question: str) -> str | None:
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "Ты умный и быстрый ИИ-помощник в Telegram. Отвечай чётко, понятно и по делу на русском языке. "
-                "Никогда не используй звёздочки ** или * для оформления текста, пиши чистым текстом."
-            )
-        },
+        {"role": "system", "content": BLITZ_AI_SYSTEM_PROMPT},
         {"role": "user", "content": question}
     ]
-    return await generate_llm_response(messages, max_tokens=400)
+    return await generate_llm_response(messages, max_tokens=70)
 
 
-# --- Меню и настройки ---
+# --- Клавиатуры меню, категорий команд и тарифов ---
 async def build_main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings")],
-        [InlineKeyboardButton(text="📋 Все команды", callback_data="show_commands")]
+        [
+            InlineKeyboardButton(text="📋 Команды", callback_data="cmd_cats"),
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings")
+        ],
+        [
+            InlineKeyboardButton(text="💎 Тариф и подписка", callback_data="open_tariffs")
+        ]
     ])
+
+
+def build_categories_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    cat_keys = list(COMMAND_CATEGORIES.keys())
+    for i in range(0, len(cat_keys), 2):
+        row = []
+        for key in cat_keys[i:i + 2]:
+            row.append(InlineKeyboardButton(
+                text=COMMAND_CATEGORIES[key]["title"],
+                callback_data=f"cat_{key}"
+            ))
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_category_commands_keyboard(cat_key: str) -> InlineKeyboardMarkup:
+    cat = COMMAND_CATEGORIES[cat_key]
+    rows = []
+    for cmd_key, cmd_info in cat["commands"].items():
+        rows.append([InlineKeyboardButton(
+            text=cmd_info["btn"],
+            callback_data=f"cmdinfo_{cat_key}_{cmd_key}"
+        )])
+    rows.append([
+        InlineKeyboardButton(text="⬅️ К категориям", callback_data="cmd_cats"),
+        InlineKeyboardButton(text="🏠 Меню", callback_data="open_main_menu")
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_command_detail_keyboard(cat_key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="⬅️ Назад к категории", callback_data=f"cat_{cat_key}"),
+            InlineKeyboardButton(text="📂 Все категории", callback_data="cmd_cats")
+        ]
+    ])
+
+
+async def build_tariffs_keyboard(owner_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"⭐️ Купить 1 месяц — {SUB_PRICE_STARS} Stars", callback_data="buy_sub_stars")],
+        [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="open_tariffs")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
+    ])
+
+
+async def build_tariffs_text(owner_id: int) -> str:
+    st = await check_subscription_status(owner_id)
+    if st["mode"] == "admin":
+        status_line = "👑 <b>Безлимитный доступ (Администратор)</b>"
+    elif st["mode"] == "paid":
+        status_line = f"✅ <b>Активна платная подписка</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
+    elif st["mode"] == "trial":
+        status_line = f"🎁 <b>Активен пробный период (5 дней)</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
+    else:
+        status_line = "🔒 <b>Пробный период (5 дней) завершён</b>\nДля продолжения работы оплатите подписку."
+
+    return (
+        f"💎 <b>Тарифы и доступ к боту</b>\n\n"
+        f"{status_line}\n\n"
+        f"📌 <b>Условия:</b>\n"
+        f"• Новым пользователям даётся <b>5 дней бесплатного теста</b>.\n"
+        f"• После окончания теста подписка стоит <b>{SUB_PRICE_STARS} ⭐️ Telegram Stars за 30 дней</b>.\n"
+        f"• Оплата происходит в 1 клик внутри Telegram, доступ активируется мгновенно."
+    )
 
 
 async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
@@ -740,71 +1083,89 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-def get_commands_text() -> str:
-    return (
-        "📋 <b>Список команд</b>\n\n"
-        "<b>🤖 Нейросеть и автоответчик</b>\n"
-        "├ <code>.ai [вопрос]</code> — спросить нейросеть прямо в чате\n"
-        "├ <code>.autoreply on</code> / <code>off</code> — вкл/выкл ИИ-автоответчик в ЛС\n"
-        "├ <code>.prompt [текст]</code> — свой промпт для автоответчика\n"
-        "└ <code>.prompt reset</code> — сбросить промпт на стандартный\n\n"
-        "<b>🗑 Автоудаление и очистка</b>\n"
-        "├ <code>.autodel 1h</code> / <code>1d</code> / <code>30m</code> / <code>off</code>\n"
-        "│  └ автоудаление входящих собеседника\n"
-        "└ <code>.clear_all</code>\n"
-        "   └ очистить кэш чата и удалить доступные сообщения\n\n"
-        "<b>📌 Статус, заметки и поиск</b>\n"
-        "├ <code>.afk [причина]</code> / <code>.unafk</code> — статус «Отошёл»\n"
-        "├ <code>.note [имя] [текст]</code> — сохранить заметку\n"
-        "├ <code>.get [имя]</code> / <code>.notes</code> / <code>.delnote [имя]</code>\n"
-        "├ <code>.find [слово]</code> — поиск по кэшу чата\n"
-        "├ <code>.stats</code> — статистика кэша и настроек чата\n"
-        "└ <code>.roll [макс]</code> / <code>.choose a, b, c</code>\n\n"
-        "<b>🛠 Утилиты и эффекты</b>\n"
-        "├ <code>.calc</code> — инлайн-калькулятор\n"
-        "├ <code>.q</code> — стикер-цитата через Playwright (в ответ на сообщение)\n"
-        "├ <code>.l [текст]</code> — сердечко в квадрате\n"
-        "├ <code>.spam [кол-во] [текст]</code> — отправка с прогресс-баром\n"
-        "└ <code>.mute</code> / <code>.unmute</code> — мут чата\n\n"
-        "<b>✨ Анимации текста</b>\n"
-        "├ <code>.f [текст]</code> — плавный матричный набор\n"
-        "├ <code>.hack [текст]</code> — расшифровка взлома со шкалой\n"
-        "├ <code>.wave [текст]</code> — бегущая неоновая волна\n"
-        "├ <code>.love [текст]</code> — превращение букв в сердца\n"
-        "└ <code>.glitch [текст]</code> — кибер-сбой и стабилизация\n\n"
-        "<b>🤡 Режим тролля (30 сек)</b>\n"
-        "└ <code>.troll</code> [<code>anime</code> / <code>boomer</code> / <code>caps</code>]\n\n"
-        "<b>🎮 Мини-игры (Minigams.py)</b>\n"
-        "├ <code>.x</code> — крестики-нолики\n"
-        "├ <code>.or</code> — орёл или решка\n"
-        "├ <code>.s</code> — морской бой с расстановкой кораблей (5×5)\n"
-        "├ <code>.w</code> / <code>.w stop</code> — полноценные слова\n"
-        "├ <code>.b</code> — кости (до 3 побед)\n"
-        "├ <code>.rps</code> — камень, ножницы, бумага\n"
-        "└ <code>.duel</code> — ковбойская дуэль"
-    )
-
-
-@router.message(Command("start", "settings"))
+# --- Команды в ЛС с ботом (/start, /settings, /commands, /tariffs, /pay) ---
+@router.message(Command("start", "settings", "commands", "tariffs", "pay"))
 async def cmd_start(message: Message):
     owner_id = message.from_user.id
     await get_user_settings(owner_id)
-    if message.text and "settings" in message.text:
+    txt = (message.text or "").lower()
+
+    if "settings" in txt:
         await message.answer(
             "⚙️ <b>Настройки профиля и Секретаря</b>\n\nВыбери параметр:",
             reply_markup=await build_settings_keyboard(owner_id),
             parse_mode="HTML"
         )
-    else:
+    elif "commands" in txt:
         await message.answer(
-            "👋 <b>Главное меню</b>\n\nУправляй настройками Секретаря и смотри список команд:",
+            "📋 <b>Категории команд</b>\n\nВыбери нужный раздел, чтобы посмотреть команды и их описание:",
+            reply_markup=build_categories_keyboard(),
+            parse_mode="HTML"
+        )
+    elif "tariffs" in txt or "pay" in txt:
+        await message.answer(
+            await build_tariffs_text(owner_id),
+            reply_markup=await build_tariffs_keyboard(owner_id),
+            parse_mode="HTML"
+        )
+    else:
+        st = await check_subscription_status(owner_id)
+        badge = (
+            "👑 Безлимит" if st["mode"] == "admin"
+            else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
+            else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
+            else "🔒 Тест истёк (20 ⭐️/мес)"
+        )
+        await message.answer(
+            f"👋 <b>Главное меню</b>\n"
+            f"Статус доступа: <b>{badge}</b>\n\n"
+            f"Выбери раздел ниже:",
             reply_markup=await build_main_menu_keyboard(),
             parse_mode="HTML"
         )
 
 
+# --- Telegram Stars оплата подписки ---
+@router.callback_query(F.data == "buy_sub_stars")
+async def handle_buy_sub_stars(callback: CallbackQuery):
+    owner_id = callback.from_user.id
+    await callback.answer()
+    await bot.send_invoice(
+        chat_id=owner_id,
+        title="Подписка на Бизнес-Секретаря (30 дней)",
+        description="Полный доступ ко всем командам, ИИ-автоответчику, слежке за удалёнными сообщениями, стикерам и мини-играм на 30 дней.",
+        payload=f"sub_30d_{owner_id}",
+        currency="XTR",
+        prices=[LabeledPrice(label="Подписка на 1 месяц", amount=SUB_PRICE_STARS)],
+    )
+
+
+@router.pre_checkout_query()
+async def handle_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    await pre_checkout_query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def handle_successful_payment(message: Message):
+    owner_id = message.from_user.id
+    payload = message.successful_payment.invoice_payload or ""
+    if payload.startswith("sub_30d_"):
+        new_until = await grant_subscription_days(owner_id, 30)
+        rem = format_time_left(new_until - time.time())
+        await message.answer(
+            f"🎉 <b>Оплата прошла успешно!</b>\n\n"
+            f"Подписка активирована на 30 дней (осталось: <b>{rem}</b>).\n"
+            f"Все функции бота в бизнес-чатах снова доступны!",
+            reply_markup=await build_main_menu_keyboard(),
+            parse_mode="HTML"
+        )
+
+
+# --- Навигация по меню, категориям команд, настройкам и тарифам ---
 @router.callback_query(
-    F.data.in_({"open_main_menu", "open_settings", "show_commands"})
+    F.data.in_({"open_main_menu", "open_settings", "cmd_cats", "open_tariffs"})
+    | F.data.startswith("cat_")
+    | F.data.startswith("cmdinfo_")
     | F.data.startswith("cfg_")
 )
 async def handle_menu_and_settings(callback: CallbackQuery):
@@ -812,9 +1173,74 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     data = callback.data
 
     if data == "open_main_menu":
+        st = await check_subscription_status(owner_id)
+        badge = (
+            "👑 Безлимит" if st["mode"] == "admin"
+            else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
+            else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
+            else "🔒 Тест истёк (20 ⭐️/мес)"
+        )
         await callback.message.edit_text(
-            "👋 <b>Главное меню</b>\n\nВыбери нужный раздел:",
+            f"👋 <b>Главное меню</b>\n"
+            f"Статус доступа: <b>{badge}</b>\n\n"
+            f"Выбери нужный раздел:",
             reply_markup=await build_main_menu_keyboard(),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data == "open_tariffs":
+        await callback.message.edit_text(
+            await build_tariffs_text(owner_id),
+            reply_markup=await build_tariffs_keyboard(owner_id),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data == "cmd_cats":
+        await callback.message.edit_text(
+            "📋 <b>Категории команд</b>\n\nВыбери категорию:",
+            reply_markup=build_categories_keyboard(),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data.startswith("cat_"):
+        cat_key = data.split("_", 1)[1]
+        cat = COMMAND_CATEGORIES.get(cat_key)
+        if not cat:
+            await callback.answer("Категория не найдена.")
+            return
+        await callback.message.edit_text(
+            f"<b>{cat['title']}</b>\n"
+            f"<i>{cat['desc']}</i>\n\n"
+            f"Нажми на нужную команду, чтобы открыть её описание и пример:",
+            reply_markup=build_category_commands_keyboard(cat_key),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data.startswith("cmdinfo_"):
+        parts = data.split("_", 2)
+        if len(parts) < 3:
+            await callback.answer()
+            return
+        cat_key, cmd_key = parts[1], parts[2]
+        cat = COMMAND_CATEGORIES.get(cat_key)
+        cmd_info = cat["commands"].get(cmd_key) if cat else None
+        if not cmd_info:
+            await callback.answer("Команда не найдена.")
+            return
+        await callback.message.edit_text(
+            f"📌 <b>Команда:</b> <code>{escape_html(cmd_info['syntax'])}</code>\n"
+            f"📂 <b>Категория:</b> {cat['title']}\n\n"
+            f"📝 <b>Описание:</b>\n{escape_html(cmd_info['desc'])}\n\n"
+            f"💡 <b>Пример использования:</b>\n<code>{escape_html(cmd_info['example'])}</code>",
+            reply_markup=build_command_detail_keyboard(cat_key),
             parse_mode="HTML"
         )
         await callback.answer()
@@ -830,11 +1256,6 @@ async def handle_menu_and_settings(callback: CallbackQuery):
             reply_markup=await build_settings_keyboard(owner_id),
             parse_mode="HTML"
         )
-        await callback.answer()
-        return
-
-    if data == "show_commands":
-        await callback.message.answer(get_commands_text(), parse_mode="HTML")
         await callback.answer()
         return
 
@@ -1112,14 +1533,24 @@ def safe_eval_calc(expr: str) -> str:
 # --- Подключение бизнес-аккаунта ---
 @router.business_connection()
 async def on_business_connection(connection: BusinessConnection):
-    business_owners[connection.id] = connection.user.id
-    await get_user_settings(connection.user.id)
-    logging.info(f"✅ Бот подключен: {connection.user.full_name} (ID: {connection.user.id})")
+    owner_id = connection.user.id
+    business_owners[connection.id] = owner_id
+    await get_user_settings(owner_id)
+    st = await check_subscription_status(owner_id)
+    logging.info(f"✅ Бот подключен: {connection.user.full_name} (ID: {owner_id})")
     try:
+        sub_note = (
+            f"🎁 Активирован бесплатный тест на <b>5 дней</b> (осталось {format_time_left(st['remaining'])})."
+            if st["mode"] == "trial"
+            else f"✅ Активна подписка (осталось {format_time_left(st['remaining'])})."
+            if st["mode"] in ("paid", "admin")
+            else f"🔒 Пробный период истёк. Оформи подписку за <b>{SUB_PRICE_STARS} ⭐️/мес</b>."
+        )
         await bot.send_message(
-            chat_id=connection.user.id,
-            text="✅ Бизнес-аккаунт подключён! Выбери действие в меню:",
-            reply_markup=await build_main_menu_keyboard()
+            chat_id=owner_id,
+            text=f"✅ Бизнес-аккаунт подключён!\n{sub_note}\n\nВыбери действие в меню:",
+            reply_markup=await build_main_menu_keyboard(),
+            parse_mode="HTML"
         )
     except Exception as e:
         logging.warning(f"Не удалось отправить меню в ЛС: {e}")
@@ -1146,6 +1577,24 @@ async def handle_business_message(message: Message, bot: Bot):
     text = (message.text or "").strip()
     text_lower = text.lower()
     now_ts = time.time()
+
+    # Проверка подписки / 5-дневного теста
+    sub_status = await check_subscription_status(owner_id)
+    if not sub_status["active"]:
+        if user_id == owner_id and text_lower.startswith("."):
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            if now_ts - expired_notified_owners.get(owner_id, 0) > 60:
+                expired_notified_owners[owner_id] = now_ts
+                try:
+                    await bot.send_message(
+                        chat_id=owner_id,
+                        text=await build_tariffs_text(owner_id),
+                        reply_markup=await build_tariffs_keyboard(owner_id),
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+        return
 
     # Отмечаем активность владельца ТОЛЬКО если это не служебная команда .afk
     if user_id == owner_id and not text_lower.startswith(".afk"):
@@ -1207,26 +1656,35 @@ async def handle_business_message(message: Message, bot: Bot):
     # 5. Команды владельца
     if user_id == owner_id:
         if text_lower == ".help":
-            await message.answer(get_commands_text(), parse_mode="HTML")
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            try:
+                await bot.send_message(
+                    chat_id=owner_id,
+                    text="📋 <b>Категории команд</b>\n\nВыбери нужный раздел:",
+                    reply_markup=build_categories_keyboard(),
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
             return
 
         elif text_lower.startswith(".ai "):
             question = text[4:].strip()
             if not question:
-                await message.answer("❌ Напиши вопрос после команды: <code>.ai как работает квантовый компьютер?</code>", parse_mode="HTML")
+                await message.answer("❌ Напиши вопрос после команды: <code>.ai сколько цифр в числе пи?</code>", parse_mode="HTML")
                 return
-            wait_msg = await message.answer("🧠 <i>Думаю...</i>", parse_mode="HTML")
+            wait_msg = await message.answer("⚡ <i>Отвечаю...</i>", parse_mode="HTML")
             answer = await ask_ai_direct(question)
             if answer:
                 await safe_edit_text(
                     wait_msg,
-                    f"🤖 <b>Ответ ИИ:</b>\n\n{escape_html(answer)}",
+                    f"🤖 {escape_html(answer)}",
                     parse_mode="HTML"
                 )
             else:
                 await safe_edit_text(
                     wait_msg,
-                    "⚠️ Нейросеть не ответила. Проверь <code>AI_API_KEY</code> или <code>llmf</code>.",
+                    "⚠️ ИИ не успел ответить. Проверь <code>AI_API_KEY</code> или <code>llmf</code>.",
                     parse_mode="HTML"
                 )
             return
@@ -1256,7 +1714,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 cur_p = cfg["custom_prompt"] or PERSONAS[cfg["ai_persona"]]["prompt"]
                 await message.answer(
                     f"📝 <b>Текущий промпт автоответчика:</b>\n<code>{escape_html(cur_p)}</code>\n\n"
-                    f"Изменить: <code>.prompt Ты помощник создателя...</code>\n"
+                    f"Изменить: <code>.prompt Отвечай коротко...</code>\n"
                     f"Сбросить: <code>.prompt reset</code>",
                     parse_mode="HTML"
                 )
@@ -1563,7 +2021,7 @@ async def handle_business_message(message: Message, bot: Bot):
             parse_mode="HTML"
         )
 
-    # 8. Автоответчик ИИ (работает И когда включён .afk, И когда владелец не писал дольше ai_idle_sec)
+    # 8. Автоответчик ИИ
     if user_id != owner_id and text and cfg["ai_autoreply"]:
         idle = now_ts - last_owner_seen.get(owner_id, 0)
         if afk_st["is_afk"] or idle >= cfg["ai_idle_sec"]:
@@ -1624,6 +2082,10 @@ async def handle_edited_business_message(message: Message, bot: Bot):
     if not owner_id:
         return
 
+    sub_status = await check_subscription_status(owner_id)
+    if not sub_status["active"]:
+        return
+
     cfg = await get_user_settings(owner_id)
     row = await db_fetchone(
         "SELECT text, user_name, chat_title FROM cached_messages WHERE conn_id = ? AND message_id = ?",
@@ -1670,6 +2132,10 @@ async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: 
     conn_id = event.business_connection_id
     owner_id = await get_owner_id(bot, conn_id)
     if not owner_id:
+        return
+
+    sub_status = await check_subscription_status(owner_id)
+    if not sub_status["active"]:
         return
 
     cfg = await get_user_settings(owner_id)
