@@ -1,2177 +1,755 @@
-import os
-import re
-import ast
-import operator
-import html as html_lib
 import asyncio
+import hashlib
+import json
 import logging
+import os
 import random
+import re
 import time
-import io
-import base64
-import sqlite3
-import aiohttp
-from PIL import Image, ImageDraw, ImageFont
+from pathlib import Path
+from typing import Any
+
+import requests
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BusinessConnection, BusinessMessagesDeleted, BufferedInputFile,
-    LabeledPrice, PreCheckoutQuery
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
 )
-from Minigams import games_router, handle_game_text
+from dotenv import load_dotenv
 
+from Minigams import games_router, handle_bs_dm_start, handle_game_text
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger("spooky_bot")
+
+# =====================================================================
+# ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ И ХРАНИЛИЩЕ (/app/data)
+# =====================================================================
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("BOT_KEY") or "").strip()
+AI_API_KEY = (os.getenv("AI_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
+OWNER_ID = int((os.getenv("OWNER_ID") or "0").strip() or "0")
+
+DATA_DIR = Path("/app/data") if Path("/app/data").exists() or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") else Path("data")
 try:
-    from playwright.async_api import async_playwright
-except ImportError:
-    async_playwright = None
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    DATA_DIR = Path(".")
 
-try:
-    import llmf
-except ImportError:
-    llmf = None
+STATE_FILE = DATA_DIR / "bot_state.json"
+QUOTE_CACHE_DIR = DATA_DIR / "quote_cache"
+QUOTE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN не задан!")
-
-AI_API_KEY = (
-    os.getenv("AI_API_KEY")
-    or os.getenv("GROQ_API_KEY")
-    or os.getenv("OPENROUTER_API_KEY")
-    or os.getenv("OPENAI_API_KEY")
-    or ""
-).strip()
-
-_is_groq = AI_API_KEY.startswith("gsk_")
-AI_BASE_URL = os.getenv(
-    "AI_BASE_URL",
-    "https://api.groq.com/openai/v1" if _is_groq else "https://openrouter.ai/api/v1"
-).strip()
-
-if _is_groq:
-    _env_model = os.getenv("AI_MODEL", "").strip()
-    FAST_AI_MODELS = [
-        m for m in [
-            _env_model,
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "openai/gpt-oss-20b",
-        ] if m
-    ]
-else:
-    FAST_AI_MODELS = [
-        os.getenv("AI_MODEL", "google/gemini-2.0-flash-lite-preview-02-05:free"),
-        "google/gemma-3-27b-it:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "openrouter/free",
-    ]
-
-DB_PATH = os.getenv("DB_PATH", "secretary_bot.db")
-
-TRIAL_SECONDS = 5 * 86400
-SUB_PRICE_STARS = 20
-SUB_PERIOD_SECONDS = 30 * 86400
-
-ADMIN_IDS = {
-    int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()
+DEFAULT_STATE: dict[str, Any] = {
+    "auto_reply_enabled": True,
+    "auto_reply_text": "Сейчас отошёл от чата, отвечу чуть позже.",
+    "troll_default_seconds": 30,
+    "typing_anim_style": "smooth",  # smooth | wave | typewriter
+    "user_access": {},       # str(user_id): {"days": int, "expires_at": float, "granted_by": int}
+    "active_trolls": {},     # str(user_id): {"mode": str, "expires_at": float, "chat_id": int | None}
+    "stats": {
+        "quotes_generated": 0,
+        "ai_requests": 0,
+        "auto_replies_sent": 0,
+    },
 }
 
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-router = Router()
-dp.include_router(games_router)
-dp.include_router(router)
+
+def load_state() -> dict[str, Any]:
+    if not STATE_FILE.exists():
+        return json.loads(json.dumps(DEFAULT_STATE))
+    try:
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        merged = json.loads(json.dumps(DEFAULT_STATE))
+        for k, v in raw.items():
+            if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                merged[k].update(v)
+            else:
+                merged[k] = v
+        return merged
+    except Exception as exc:
+        logger.warning("Не удалось прочитать состояние: %s", exc)
+        return json.loads(json.dumps(DEFAULT_STATE))
 
 
-def init_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS user_settings (
-            owner_id INTEGER PRIMARY KEY,
-            notify_deleted INTEGER DEFAULT 1,
-            notify_edited INTEGER DEFAULT 1,
-            ai_autoreply INTEGER DEFAULT 0,
-            ai_idle_sec INTEGER DEFAULT 60,
-            ai_persona TEXT DEFAULT 'default',
-            custom_prompt TEXT DEFAULT '',
-            trial_started_at REAL DEFAULT 0,
-            sub_until REAL DEFAULT 0
+def save_state(state: dict[str, Any]) -> None:
+    try:
+        STATE_FILE.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
-    """)
-    for col_sql in [
-        "ALTER TABLE user_settings ADD COLUMN custom_prompt TEXT DEFAULT ''",
-        "ALTER TABLE user_settings ADD COLUMN trial_started_at REAL DEFAULT 0",
-        "ALTER TABLE user_settings ADD COLUMN sub_until REAL DEFAULT 0",
-    ]:
+    except Exception as exc:
+        logger.warning("Не удалось сохранить состояние: %s", exc)
+
+
+STATE = load_state()
+
+# Присутствие владельца в чатах: chat_id -> timestamp последней активности
+owner_last_seen_chat: dict[int, float] = {}
+owner_last_seen_global: float = 0.0
+# Антиспам автоответчика: (chat_id, user_id) -> timestamp последнего автоответа
+auto_reply_cooldown: dict[tuple[int, int], float] = {}
+
+router = Router()
+
+
+def is_owner(user_id: int | None) -> bool:
+    if not user_id:
+        return False
+    if OWNER_ID:
+        return user_id == OWNER_ID
+    return True
+
+
+def has_active_access(user_id: int | None) -> tuple[bool, int]:
+    """Возвращает (есть_доступ, осталось_дней_округлённо)."""
+    if not user_id:
+        return False, 0
+    if OWNER_ID and user_id == OWNER_ID:
+        return True, 9999
+    entry = STATE.get("user_access", {}).get(str(user_id))
+    if not entry:
+        return False, 0
+    expires_at = float(entry.get("expires_at", 0))
+    now = time.time()
+    if expires_at <= now:
+        return False, 0
+    days_left = max(1, int((expires_at - now + 86399) // 86400))
+    return True, days_left
+
+
+def get_active_troll_mode(user_id: int | None, chat_id: int | None = None) -> str | None:
+    if not user_id:
+        return None
+    trolls = STATE.get("active_trolls", {})
+    entry = trolls.get(str(user_id))
+    if not entry:
+        return None
+    now = time.time()
+    if float(entry.get("expires_at", 0)) <= now:
+        trolls.pop(str(user_id), None)
+        save_state(STATE)
+        return None
+    target_chat = entry.get("chat_id")
+    if target_chat is not None and chat_id is not None and int(target_chat) != int(chat_id):
+        return None
+    return str(entry.get("mode") or "")
+
+
+# =====================================================================
+# 1. ТРАНСФОРМАЦИЯ ТЕКСТА ДЛЯ .troll (1 РАЗ НА СООБЩЕНИЕ, БЕЗ ДОП. СЛОВ)
+# =====================================================================
+def transform_troll_text(text: str, mode: str) -> str:
+    mode = (mode or "anime").lower().strip()
+    words = text.split(" ")
+
+    if mode == "anime":
+        out_words = []
+        for w in words:
+            if not w:
+                out_words.append(w)
+                continue
+            # Лёгкое заикание первого слога + мягкое растяжение гласной
+            clean_alpha = re.sub(r"[^А-Яа-яЁёA-Za-z]", "", w)
+            if len(clean_alpha) >= 3:
+                prefix = clean_alpha[:2]
+                stutter = f"{prefix}-{w}"
+            else:
+                stutter = w
+            stutter = re.sub(
+                r"([аеёиоуыэюяaeiouy])",
+                lambda m: m.group(1) + m.group(1) if random.random() < 0.25 else m.group(1),
+                stutter,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            out_words.append(stutter)
+        return " ".join(out_words)
+
+    if mode == "boomer":
+        out_words = []
+        for idx, w in enumerate(words):
+            if not w:
+                out_words.append(w)
+                continue
+            if idx > 0 and idx % 3 == 0:
+                w = f"...{w}"
+            if w.endswith((".", "!", "?")):
+                w = w[:-1] + "..."
+            out_words.append(w)
+        result = " ".join(out_words)
+        if not result.endswith("..."):
+            result = f"{result}..."
+        return result
+
+    if mode == "caps":
+        chars = []
+        upper_toggle = True
+        for ch in text:
+            if ch.isalpha():
+                chars.append(ch.upper() if upper_toggle else ch.lower())
+                upper_toggle = not upper_toggle
+            else:
+                chars.append(ch)
+        return "".join(chars)
+
+    return text
+
+
+# =====================================================================
+# 2. ПЛАВНАЯ АНИМАЦИЯ НАБОРА ТЕКСТА (БЕЗ ПРОГЛАТЫВАНИЯ БУКВ)
+# =====================================================================
+async def animate_text_reply(message: Message, final_text: str, style: str = "smooth") -> None:
+    if not final_text:
+        return
+    if len(final_text) < 12:
+        await message.answer(final_text)
+        return
+
+    sent = await message.answer("✍️")
+    total_len = len(final_text)
+    # Делим ровно на шаги по символам, чтобы ни одна буква не пропадала
+    steps = min(14, max(5, total_len // 12))
+    chunk_size = max(1, (total_len + steps - 1) // steps)
+
+    prev_rendered = ""
+    for pos in range(chunk_size, total_len + 1, chunk_size):
+        part = final_text[:pos]
+        if style == "wave":
+            cursor = "🌊" if (pos // chunk_size) % 2 == 0 else "✨"
+            rendered = f"{part}{cursor}"
+        elif style == "typewriter":
+            rendered = f"{part}▍"
+        else:
+            rendered = part
+
+        if rendered != prev_rendered:
+            try:
+                await sent.edit_text(rendered)
+                prev_rendered = rendered
+            except Exception:
+                pass
+        await asyncio.sleep(0.14)
+
+    if prev_rendered != final_text:
         try:
-            cur.execute(col_sql)
+            await sent.edit_text(final_text)
         except Exception:
             pass
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS chat_autodelete (
-            chat_id INTEGER PRIMARY KEY,
-            ttl_seconds INTEGER DEFAULT 0
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS scheduled_deletes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conn_id TEXT NOT NULL,
-            chat_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL,
-            delete_at REAL NOT NULL
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS cached_messages (
-            conn_id TEXT NOT NULL,
-            chat_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL,
-            text TEXT,
-            user_id INTEGER,
-            user_name TEXT,
-            chat_title TEXT,
-            timestamp REAL,
-            PRIMARY KEY (conn_id, message_id)
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS afk_status (
-            owner_id INTEGER PRIMARY KEY,
-            is_afk INTEGER DEFAULT 0,
-            reason TEXT DEFAULT '',
-            since_ts REAL DEFAULT 0
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS chat_notes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            content TEXT NOT NULL,
-            UNIQUE(chat_id, name)
-        )
-    """)
-    conn.commit()
-    return conn
 
-
-db = init_db()
-db_lock = asyncio.Lock()
-
-
-async def db_execute(query: str, params: tuple = ()):
-    async with db_lock:
-        def _run():
-            cur = db.cursor()
-            cur.execute(query, params)
-            db.commit()
-            return cur
-        return await asyncio.to_thread(_run)
-
-
-async def db_fetchall(query: str, params: tuple = ()):
-    async with db_lock:
-        def _run():
-            cur = db.cursor()
-            cur.execute(query, params)
-            return cur.fetchall()
-        return await asyncio.to_thread(_run)
-
-
-async def db_fetchone(query: str, params: tuple = ()):
-    async with db_lock:
-        def _run():
-            cur = db.cursor()
-            cur.execute(query, params)
-            return cur.fetchone()
-        return await asyncio.to_thread(_run)
-
-
-COMMAND_CATEGORIES = {
-    "main": {
-        "title": "⚙️ Основные и ИИ",
-        "desc": "Нейросеть, автоответчик в ЛС, AFK-режим и поиск по переписке.",
-        "commands": {
-            "ai": {
-                "btn": ".ai — Спросить ИИ",
-                "syntax": ".ai [вопрос]",
-                "desc": "Моментально отвечает на любой вопрос прямо в чате без лишней воды.",
-                "example": ".ai сколько цифр в числе пи?"
-            },
-            "autoreply": {
-                "btn": ".autoreply — Автоответчик",
-                "syntax": ".autoreply on / off",
-                "desc": "Включает или выключает ИИ-секретаря, который отвечает собеседникам, пока тебя нет.",
-                "example": ".autoreply on"
-            },
-            "prompt": {
-                "btn": ".prompt — Свой промпт",
-                "syntax": ".prompt [текст] / .prompt reset",
-                "desc": "Задаёт собственный характер или инструкцию для ИИ-автоответчика.",
-                "example": ".prompt Отвечай максимально коротко и по делу"
-            },
-            "afk": {
-                "btn": ".afk / .unafk — Отошёл",
-                "syntax": ".afk [причина]  |  .unafk",
-                "desc": "Включает статус «Отошёл». При первом сообщении собеседника бот предупредит его, а когда ты напишешь — выключит AFK.",
-                "example": ".afk ушёл спать до утра"
-            },
-            "find": {
-                "btn": ".find — Поиск по кэшу",
-                "syntax": ".find [слово]",
-                "desc": "Ищет сообщения по ключевому слову среди сохранённых сообщений текущего чата.",
-                "example": ".find пароль"
-            },
-            "stats": {
-                "btn": ".stats — Статистика чата",
-                "syntax": ".stats",
-                "desc": "Показывает количество сообщений в кэше, очередь автоудаления, статус мута, AFK и ИИ.",
-                "example": ".stats"
-            },
-        }
-    },
-    "clean": {
-        "title": "🗑 Очистка и заметки",
-        "desc": "Таймер автоудаления, зачистка чата, мут и быстрые заметки.",
-        "commands": {
-            "autodel": {
-                "btn": ".autodel — Автоудаление",
-                "syntax": ".autodel 10s / 30m / 1h / 1d / off",
-                "desc": "Автоматически удаляет входящие сообщения собеседника через заданное время.",
-                "example": ".autodel 1h"
-            },
-            "clear_all": {
-                "btn": ".clear_all — Очистить чат",
-                "syntax": ".clear_all",
-                "desc": "Очищает кэш текущего чата и удаляет все доступные боту сообщения в переписке.",
-                "example": ".clear_all"
-            },
-            "mute": {
-                "btn": ".mute / .unmute — Мут",
-                "syntax": ".mute  |  .unmute",
-                "desc": "Моментально удаляет все новые сообщения собеседника в текущем чате.",
-                "example": ".mute"
-            },
-            "note": {
-                "btn": ".note / .get — Заметки",
-                "syntax": ".note [имя] [текст]  |  .get [имя]",
-                "desc": "Сохраняет быструю текстовую заметку для этого чата и достаёт её по имени.",
-                "example": ".note карта 2200 7000 0000 0000"
-            },
-            "notes": {
-                "btn": ".notes / .delnote — Список",
-                "syntax": ".notes  |  .delnote [имя]",
-                "desc": "Показывает список всех сохранённых заметок в чате или удаляет выбранную.",
-                "example": ".notes"
-            },
-        }
-    },
-    "fun": {
-        "title": "✨ Утилиты и эффекты",
-        "desc": "Стикер-цитаты, калькулятор, анимации текста и режим тролля.",
-        "commands": {
-            "q": {
-                "btn": ".q — Стикер-цитата",
-                "syntax": ".q (в ответ на сообщение)",
-                "desc": "Делает красивый Telegram-стикер с аватаркой и текстом сообщения через Playwright.",
-                "example": "Ответь на любое сообщение текстом .q"
-            },
-            "calc": {
-                "btn": ".calc — Калькулятор",
-                "syntax": ".calc",
-                "desc": "Открывает интерактивный кнопочный калькулятор прямо в чате.",
-                "example": ".calc"
-            },
-            "anim": {
-                "btn": ".f / .hack / .wave / .love",
-                "syntax": ".f [текст] | .hack [текст] | .wave [текст] | .love [текст] | .glitch [текст]",
-                "desc": "Анимирует твоё сообщение в реальном времени: матричный набор, взлом, волна, сердца или глитч.",
-                "example": ".hack взламываю пентагон"
-            },
-            "troll": {
-                "btn": ".troll — Режим тролля",
-                "syntax": ".troll [anime / boomer / caps]",
-                "desc": "На 30 секунд автоматически искажает твои отправляемые сообщения в выбранном стиле.",
-                "example": ".troll anime"
-            },
-            "spam": {
-                "btn": ".spam — Спам с шкалой",
-                "syntax": ".spam [кол-во] [текст]",
-                "desc": "Отправляет сообщение от 1 до 50 раз с живым прогресс-баром.",
-                "example": ".spam 5 просыпайся"
-            },
-            "rand": {
-                "btn": ".roll / .choose / .l",
-                "syntax": ".roll [макс] | .choose a, b | .l [текст]",
-                "desc": "Случайное число, выбор из вариантов через запятую или текст в рамке из сердечек.",
-                "example": ".choose пицца, роллы, бургер"
-            },
-        }
-    },
-    "games": {
-        "title": "🎮 Мини-игры",
-        "desc": "Интерактивные игры на двоих прямо в личной переписке.",
-        "commands": {
-            "ttt": {
-                "btn": ".x — Крестики-нолики",
-                "syntax": ".x",
-                "desc": "Классические крестики-нолики 3×3 на инлайн-кнопках против собеседника.",
-                "example": ".x"
-            },
-            "bs": {
-                "btn": ".s — Морской бой",
-                "syntax": ".s",
-                "desc": "Морской бой 5×5 с ручной или автоматической расстановкой 4 кораблей.",
-                "example": ".s"
-            },
-            "words": {
-                "btn": ".w — Игра в слова",
-                "syntax": ".w  |  .w stop",
-                "desc": "Цепочка слов по очереди на последнюю букву предыдущего слова (с проверкой повторов).",
-                "example": ".w"
-            },
-            "duel": {
-                "btn": ".duel — Ковбойская дуэль",
-                "syntax": ".duel",
-                "desc": "Дуэль на реакцию: ждёте сигнал «ОГОНЬ!» и жмёте на курок быстрее соперника.",
-                "example": ".duel"
-            },
-            "dice": {
-                "btn": ".b — Кости (до 3 побед)",
-                "syntax": ".b",
-                "desc": "Поочерёдный бросок кубика (1–6) по раундам до 3 побед.",
-                "example": ".b"
-            },
-            "rps_or": {
-                "btn": ".rps / .or — КНБ и Монетка",
-                "syntax": ".rps  |  .or",
-                "desc": "Камень-ножницы-бумага (.rps) или подбрасывание монетки Орёл/Решка (.or).",
-                "example": ".rps"
-            },
-        }
-    }
-}
-
-
-PERSONAS = {
-    "default": {
-        "title": "🤖 Помощник создателя",
-        "prompt": (
-            "Ты ИИ-секретарь в личной переписке Telegram. Ты общаешься НЕ от лица владельца, а как его "
-            "отдельный цифровой помощник, пока владелец отошёл или не в сети. Отвечай собеседнику максимально "
-            "коротко (1 предложение, 5–15 слов), спокойно и по делу на русском языке. "
-            "Не подыгрывай агрессии, угрозам или криминалу. Никогда не используй звёздочки ** или *."
-        )
-    },
-    "anime": {
-        "title": "🌸 Аниме",
-        "prompt": (
-            "Ты милый цифровой аниме-помощник владельца Telegram-аккаунта (не сам владелец). Отвечай собеседнику "
-            "на русском языке очень коротко (1 предложение), с лёгкими эмодзи 🌸✨, без звёздочек ** или *."
-        )
-    },
-    "strict": {
-        "title": "⚖️ Строгий",
-        "prompt": (
-            "Ты официальный цифровой секретарь владельца аккаунта (не сам владелец). Отвечай предельно "
-            "кратко и сухо (1 предложение): владелец недоступен, сообщение передано. Без звёздочек ** или *."
-        )
-    },
-    "musk": {
-        "title": "🚀 Илон Маск",
-        "prompt": (
-            "Ты ИИ-ассистент владельца аккаунта в лёгком техно-стиле (не сам владелец). Отвечай максимально "
-            "коротко (1 предложение) на русском языке, без звёздочек ** или *."
-        )
-    }
-}
-
-PERSONA_ORDER = ["default", "anime", "strict", "musk"]
-
-
-muted_chats = {}
-business_owners = {}
-troll_mode = {}
-calc_state = {}
-ai_history = {}
-last_owner_seen = {}
-afk_notified_chats = {}
-expired_notified_owners: dict[int, float] = {}
-cached_fast_model: str | None = None
-
-
-def clean_ai_text(raw: str) -> str:
-    cleaned = re.sub(r"\*{1,3}([^*\n]+?)\*{1,3}", r"\1", raw)
-    cleaned = cleaned.replace("**", "").replace("__", "")
-    cleaned = re.sub(r"(?m)^#{1,4}\s+", "", cleaned)
-    return cleaned.strip()
-
-
-async def get_user_settings(owner_id: int) -> dict:
-    row = await db_fetchone(
-        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt, trial_started_at, sub_until "
-        "FROM user_settings WHERE owner_id = ?",
-        (owner_id,)
+# =====================================================================
+# 3. ГЕНЕРАЦИЯ ЦИТАТЫ/СТИКЕРА (.q) ПО ШАБЛОНУ + АНИМАЦИЯ ОЖИДАНИЯ
+# =====================================================================
+def _build_quote_svg(author: str, quote_text: str) -> bytes:
+    safe_author = (
+        author.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
     )
-    now_ts = time.time()
-    if not row:
-        await db_execute(
-            "INSERT OR IGNORE INTO user_settings (owner_id, trial_started_at, sub_until) VALUES (?, ?, 0)",
-            (owner_id, now_ts)
-        )
-        return {
-            "notify_deleted": True,
-            "notify_edited": True,
-            "ai_autoreply": False,
-            "ai_idle_sec": 60,
-            "ai_persona": "default",
-            "custom_prompt": "",
-            "trial_started_at": now_ts,
-            "sub_until": 0.0,
-        }
-
-    trial_started = float(row[6] or 0.0)
-    if trial_started <= 0:
-        trial_started = now_ts
-        await db_execute("UPDATE user_settings SET trial_started_at = ? WHERE owner_id = ?", (trial_started, owner_id))
-
-    persona = row[4] if row[4] in PERSONAS else "default"
-    return {
-        "notify_deleted": bool(row[0]),
-        "notify_edited": bool(row[1]),
-        "ai_autoreply": bool(row[2]),
-        "ai_idle_sec": int(row[3]),
-        "ai_persona": persona,
-        "custom_prompt": row[5] or "",
-        "trial_started_at": trial_started,
-        "sub_until": float(row[7] or 0.0),
-    }
-
-
-async def update_user_setting(owner_id: int, field: str, value):
-    await get_user_settings(owner_id)
-    allowed = {
-        "notify_deleted", "notify_edited", "ai_autoreply",
-        "ai_idle_sec", "ai_persona", "custom_prompt",
-        "trial_started_at", "sub_until"
-    }
-    if field not in allowed:
-        return
-    await db_execute(f"UPDATE user_settings SET {field} = ? WHERE owner_id = ?", (value, owner_id))
-
-
-def format_time_left(seconds: float) -> str:
-    sec = max(0, int(seconds))
-    days = sec // 86400
-    hours = (sec % 86400) // 3600
-    mins = (sec % 3600) // 60
-    if days > 0:
-        return f"{days} д. {hours} ч."
-    if hours > 0:
-        return f"{hours} ч. {mins} мин."
-    return f"{max(1, mins)} мин."
-
-
-async def check_subscription_status(owner_id: int) -> dict:
-    if owner_id in ADMIN_IDS:
-        return {"active": True, "mode": "admin", "remaining": 999 * 86400, "sub_until": 0.0}
-
-    cfg = await get_user_settings(owner_id)
-    now_ts = time.time()
-    sub_until = cfg["sub_until"]
-    trial_end = cfg["trial_started_at"] + TRIAL_SECONDS
-
-    if sub_until > now_ts:
-        return {
-            "active": True,
-            "mode": "paid",
-            "remaining": sub_until - now_ts,
-            "sub_until": sub_until,
-        }
-    if trial_end > now_ts:
-        return {
-            "active": True,
-            "mode": "trial",
-            "remaining": trial_end - now_ts,
-            "sub_until": trial_end,
-        }
-    return {
-        "active": False,
-        "mode": "expired",
-        "remaining": 0.0,
-        "sub_until": max(sub_until, trial_end),
-    }
-
-
-async def grant_subscription_days(owner_id: int, days: int = 30) -> float:
-    cfg = await get_user_settings(owner_id)
-    now_ts = time.time()
-    base = max(now_ts, cfg["sub_until"])
-    new_until = base + days * 86400
-    await update_user_setting(owner_id, "sub_until", new_until)
-    expired_notified_owners.pop(owner_id, None)
-    return new_until
-
-
-async def get_chat_ttl(chat_id: int) -> int:
-    row = await db_fetchone("SELECT ttl_seconds FROM chat_autodelete WHERE chat_id = ?", (chat_id,))
-    return int(row[0]) if row else 0
-
-
-async def set_chat_ttl(chat_id: int, ttl_seconds: int):
-    await db_execute(
-        "INSERT INTO chat_autodelete (chat_id, ttl_seconds) VALUES (?, ?) "
-        "ON CONFLICT(chat_id) DO UPDATE SET ttl_seconds = excluded.ttl_seconds",
-        (chat_id, ttl_seconds)
-    )
-
-
-async def get_afk_status(owner_id: int) -> dict:
-    row = await db_fetchone(
-        "SELECT is_afk, reason, since_ts FROM afk_status WHERE owner_id = ?",
-        (owner_id,)
-    )
-    if not row:
-        return {"is_afk": False, "reason": "", "since_ts": 0.0}
-    return {"is_afk": bool(row[0]), "reason": row[1] or "", "since_ts": float(row[2] or 0.0)}
-
-
-async def set_afk_status(owner_id: int, is_afk: bool, reason: str = "", since_ts: float = 0.0):
-    await db_execute(
-        "INSERT INTO afk_status (owner_id, is_afk, reason, since_ts) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(owner_id) DO UPDATE SET is_afk = excluded.is_afk, reason = excluded.reason, since_ts = excluded.since_ts",
-        (owner_id, 1 if is_afk else 0, reason, since_ts)
-    )
-
-
-async def upsert_note(chat_id: int, name: str, content: str):
-    await db_execute(
-        "INSERT INTO chat_notes (chat_id, name, content) VALUES (?, ?, ?) "
-        "ON CONFLICT(chat_id, name) DO UPDATE SET content = excluded.content",
-        (chat_id, name.lower(), content)
-    )
-
-
-async def get_note(chat_id: int, name: str) -> str | None:
-    row = await db_fetchone(
-        "SELECT content FROM chat_notes WHERE chat_id = ? AND name = ?",
-        (chat_id, name.lower())
-    )
-    return row[0] if row else None
-
-
-async def delete_note(chat_id: int, name: str) -> bool:
-    cur = await db_execute(
-        "DELETE FROM chat_notes WHERE chat_id = ? AND name = ?",
-        (chat_id, name.lower())
-    )
-    return (cur.rowcount or 0) > 0
-
-
-async def list_notes(chat_id: int) -> list[str]:
-    rows = await db_fetchall(
-        "SELECT name FROM chat_notes WHERE chat_id = ? ORDER BY name ASC",
-        (chat_id,)
-    )
-    return [r[0] for r in rows]
-
-
-def parse_duration(raw: str) -> int | None:
-    s = raw.strip().lower()
-    if s in ("off", "0", "выкл", "stop"):
-        return 0
-    if len(s) < 2:
-        return None
-    unit = s[-1]
-    num_part = s[:-1]
-    if not num_part.isdigit():
-        return None
-    val = int(num_part)
-    if val <= 0:
-        return None
-    multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    if unit not in multipliers:
-        return None
-    return val * multipliers[unit]
-
-
-def format_duration(seconds: int) -> str:
-    if seconds <= 0:
-        return "выключено"
-    if seconds % 86400 == 0:
-        return f"{seconds // 86400} д."
-    if seconds % 3600 == 0:
-        return f"{seconds // 3600} ч."
-    if seconds % 60 == 0:
-        return f"{seconds // 60} мин."
-    return f"{seconds} сек."
-
-
-async def autodelete_worker(bot_instance: Bot):
-    while True:
-        await asyncio.sleep(5)
-        try:
-            now = time.time()
-            due_rows = await db_fetchall(
-                "SELECT id, conn_id, chat_id, message_id FROM scheduled_deletes WHERE delete_at <= ? LIMIT 100",
-                (now,)
-            )
-            if due_rows:
-                grouped = {}
-                ids_to_remove = []
-                for row_id, conn_id, chat_id, msg_id in due_rows:
-                    ids_to_remove.append(row_id)
-                    grouped.setdefault((conn_id, chat_id), []).append(msg_id)
-
-                for (conn_id, chat_id), msg_ids in grouped.items():
-                    for i in range(0, len(msg_ids), 50):
-                        chunk = msg_ids[i:i + 50]
-                        try:
-                            await bot_instance.delete_business_messages(
-                                business_connection_id=conn_id,
-                                message_ids=chunk
-                            )
-                        except Exception as e:
-                            logging.warning(f"Автоудаление не сработало для {chunk} в чате {chat_id}: {e}")
-
-                placeholders = ",".join("?" for _ in ids_to_remove)
-                await db_execute(f"DELETE FROM scheduled_deletes WHERE id IN ({placeholders})", tuple(ids_to_remove))
-
-            cutoff = now - 7 * 86400
-            await db_execute("DELETE FROM cached_messages WHERE timestamp < ?", (cutoff,))
-        except Exception as e:
-            logging.error(f"Ошибка в фоновом воркере автоудаления: {e}")
-
-
-async def get_owner_id(bot_instance: Bot, conn_id: str) -> int | None:
-    if conn_id in business_owners:
-        return business_owners[conn_id]
-    try:
-        conn = await bot_instance.get_business_connection(conn_id)
-        business_owners[conn_id] = conn.user.id
-        return conn.user.id
-    except Exception as e:
-        logging.error(f"Ошибка получения business_connection {conn_id}: {e}")
-        return None
-
-
-async def safe_delete_business_msg(bot_instance: Bot, conn_id: str, msg_id: int) -> bool:
-    try:
-        await bot_instance.delete_business_messages(
-            business_connection_id=conn_id,
-            message_ids=[msg_id]
-        )
-        return True
-    except Exception as e:
-        logging.warning(f"Не удалось удалить сообщение {msg_id}: {e}")
-        return False
-
-
-def make_heart_text(text: str) -> str:
-    heart = (
-        "⬜⬜⬜⬜⬜⬜⬜⬜⬜\n"
-        "⬜⬜❤️❤️⬜❤️❤️⬜⬜\n"
-        "⬜❤️❤️❤️❤️❤️❤️❤️⬜\n"
-        "⬜❤️❤️❤️❤️❤️❤️❤️⬜\n"
-        "⬜⬜❤️❤️❤️❤️❤️⬜⬜\n"
-        "⬜⬜⬜❤️❤️❤️⬜⬜⬜\n"
-        "⬜⬜⬜⬜❤️⬜⬜⬜⬜\n"
-        "⬜⬜⬜⬜⬜⬜⬜⬜⬜"
-    )
-    return f"{heart}\n\n{text}"
-
-
-def render_quote_pillow_fallback(author: str, quote_text: str) -> bytes:
-    width, height = 512, 340
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle(
-        [(12, 12), (width - 12, height - 12)],
-        radius=34,
-        fill=(28, 35, 48, 248),
-        outline=(88, 166, 255, 255),
-        width=4
-    )
-    try:
-        font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
-        font_body = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
-    except Exception:
-        font_title = ImageFont.load_default()
-        font_body = ImageFont.load_default()
-
-    draw.text((36, 30), author[:28], fill=(102, 187, 255, 255), font=font_title)
-
     words = quote_text.split()
-    lines, cur = [], ""
+    lines: list[str] = []
+    cur = ""
     for w in words:
-        test = f"{cur} {w}".strip()
-        if len(test) <= 30:
-            cur = test
+        candidate = f"{cur} {w}".strip()
+        if len(candidate) <= 28:
+            cur = candidate
         else:
             if cur:
                 lines.append(cur)
             cur = w
     if cur:
         lines.append(cur)
+    lines = lines[:7]
 
-    y = 78
-    for line in lines[:7]:
-        draw.text((36, y), line, fill=(245, 247, 250, 255), font=font_body)
-        y += 34
+    height = max(240, 120 + len(lines) * 42)
+    tspans = []
+    start_y = 105
+    for i, line in enumerate(lines):
+        esc = (
+            line.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+        tspans.append(f'<tspan x="44" dy="{0 if i == 0 else 42}">{esc}</tspan>')
 
-    buf = io.BytesIO()
-    img.save(buf, format="WEBP")
-    return buf.getvalue()
-
-
-async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | None = None) -> bytes:
-    if async_playwright is None:
-        return render_quote_pillow_fallback(author, quote_text)
-
-    safe_author = html_lib.escape(author[:32])
-    safe_text = html_lib.escape(quote_text[:500]).replace("\n", "<br>")
-    initials = html_lib.escape((author.strip()[:1] or "?").upper())
-
-    if avatar_b64:
-        avatar_html = f'<img class="avatar-img" src="data:image/jpeg;base64,{avatar_b64}" />'
-    else:
-        avatar_html = f'<div class="avatar">{initials}</div>'
-
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-    <meta charset="utf-8">
-    <style>
-      * {{ box-sizing: border-box; }}
-      body {{
-        margin: 0;
-        padding: 14px;
-        background: transparent;
-        font-family: "DejaVu Sans", "Liberation Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        display: inline-block;
-      }}
-      .wrap {{
-        display: flex;
-        align-items: flex-end;
-        gap: 12px;
-        max-width: 484px;
-      }}
-      .avatar, .avatar-img {{
-        width: 48px;
-        height: 48px;
-        border-radius: 50%;
-        flex-shrink: 0;
-        box-shadow: 0 4px 14px rgba(0,0,0,0.45);
-      }}
-      .avatar {{
-        background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-        color: #ffffff;
-        font-weight: 700;
-        font-size: 21px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-      }}
-      .avatar-img {{
-        object-fit: cover;
-        border: 2px solid rgba(108, 182, 255, 0.5);
-      }}
-      .bubble {{
-        background: linear-gradient(155deg, #1f2937 0%, #111827 100%);
-        border: 1px solid rgba(96, 165, 250, 0.35);
-        border-radius: 22px 22px 22px 6px;
-        padding: 14px 18px;
-        color: #f9fafb;
-        box-shadow: 0 10px 28px rgba(0,0,0,0.5);
-        min-width: 160px;
-      }}
-      .author {{
-        color: #60a5fa;
-        font-weight: 700;
-        font-size: 16px;
-        margin-bottom: 6px;
-        letter-spacing: 0.2px;
-      }}
-      .text {{
-        font-size: 18px;
-        line-height: 1.4;
-        word-break: break-word;
-        color: #f3f4f6;
-      }}
-    </style>
-    </head>
-    <body>
-      <div class="wrap">
-        {avatar_html}
-        <div class="bubble">
-          <div class="author">{safe_author}</div>
-          <div class="text">{safe_text}</div>
-        </div>
-      </div>
-    </body>
-    </html>
-    """
-
-    try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
-            )
-            try:
-                page = await browser.new_page(device_scale_factor=2)
-                await page.set_content(html_content, wait_until="load")
-                card = page.locator(".wrap")
-                png_bytes = await card.screenshot(omit_background=True)
-            finally:
-                await browser.close()
-
-        img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
-        w, h = img.size
-        scale = 512 / max(w, h)
-        new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
-
-        buf = io.BytesIO()
-        img.save(buf, format="WEBP", quality=92)
-        return buf.getvalue()
-    except Exception as e:
-        logging.error(f"Playwright ошибка при рендере цитаты: {e}")
-        return render_quote_pillow_fallback(author, quote_text)
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="512" height="{height}" viewBox="0 0 512 {height}">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#181824"/>
+      <stop offset="100%" stop-color="#27243d"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="496" height="{height - 16}" rx="28" fill="url(#bg)" stroke="#7c5cff" stroke-width="3"/>
+  <text x="44" y="54" fill="#b8a8ff" font-family="DejaVu Sans, Arial, sans-serif" font-size="22" font-weight="bold">{safe_author}</text>
+  <text y="{start_y}" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="30">
+    {"".join(tspans)}
+  </text>
+</svg>'''
+    return svg.encode("utf-8")
 
 
-BLITZ_AI_SYSTEM_PROMPT = (
-    "Ты супер-быстрый помощник в чате. Отвечай МАКСИМАЛЬНО коротко, прямо и без воды — в идеале 1–5 слов "
-    "или одно короткое предложение. Не расписывай теорию, не делай вступлений и длинных списков.\n"
-    "Примеры идеальных ответов:\n"
-    "- Вопрос: «сколько цифр в числе пи?» -> Ответ: «Бесконечно.»\n"
-    "- Вопрос: «столица Франции?» -> Ответ: «Париж.»\n"
-    "- Вопрос: «почему небо голубое?» -> Ответ: «Из-за рассеяния солнечного света в атмосфере.»\n"
-    "- Вопрос: «как дела?» -> Ответ: «Нормально, чем помочь?»\n"
-    "Пиши на русском языке, без markdown-звёздочек (** или *)."
-)
+async def _render_quote_image_bytes(author: str, quote_text: str) -> tuple[bytes, str]:
+    cache_key = hashlib.sha256(f"{author}|{quote_text}".encode("utf-8")).hexdigest()
+    cached_png = QUOTE_CACHE_DIR / f"{cache_key}.png"
+    if cached_png.exists():
+        return cached_png.read_bytes(), "quote.png"
 
+    svg_bytes = _build_quote_svg(author, quote_text)
 
-def _call_llmf_sync(messages: list[dict], max_tokens: int = 80) -> str | None:
-    if llmf is None:
-        return None
-    try:
-        compact_msgs = [messages[0]] + messages[-2:] if len(messages) > 3 else messages
-        if hasattr(llmf, "chat"):
-            try:
-                res = llmf.chat(compact_msgs, max_tokens=max_tokens)
-            except TypeError:
-                res = llmf.chat(compact_msgs)
-            if isinstance(res, str) and res.strip():
-                return res.strip()
-            if isinstance(res, dict):
-                txt = res.get("content") or res.get("text") or res.get("response")
-                if txt and str(txt).strip():
-                    return str(txt).strip()
-        if hasattr(llmf, "Client"):
-            client = llmf.Client()
-            if hasattr(client, "chat"):
-                try:
-                    res = client.chat(compact_msgs, max_tokens=max_tokens)
-                except TypeError:
-                    res = client.chat(compact_msgs)
-                if isinstance(res, str) and res.strip():
-                    return res.strip()
-                if isinstance(res, dict):
-                    txt = res.get("content") or res.get("text") or res.get("response")
-                    if txt and str(txt).strip():
-                        return str(txt).strip()
-        if hasattr(llmf, "generate"):
-            joined = "\n".join(f"{m['role']}: {m['content']}" for m in compact_msgs)
-            try:
-                res = llmf.generate(joined, max_tokens=max_tokens)
-            except TypeError:
-                res = llmf.generate(joined)
-            if res and str(res).strip():
-                return str(res).strip()
-    except Exception as e:
-        logging.warning(f"llmf не ответил: {e}")
-    return None
-
-
-async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> str | None:
-    global cached_fast_model
-
-    if AI_API_KEY:
-        url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
-        headers = {"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"}
-
-        ordered_models = []
-        if cached_fast_model:
-            ordered_models.append(cached_fast_model)
-        for m in FAST_AI_MODELS:
-            if m and m not in ordered_models:
-                ordered_models.append(m)
-
-        timeout = aiohttp.ClientTimeout(total=7)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            for model_name in ordered_models:
-                payload = {
-                    "model": model_name,
-                    "messages": messages,
-                    "max_tokens": max_tokens,
-                    "temperature": 0.4,
-                }
-                try:
-                    async with session.post(url, json=payload, headers=headers) as resp:
-                        if resp.status != 200:
-                            err_txt = await resp.text()
-                            logging.warning(f"API {model_name} вернул {resp.status}: {err_txt[:160]}")
-                            if cached_fast_model == model_name:
-                                cached_fast_model = None
-                            continue
-                        data = await resp.json()
-                        choices = data.get("choices") or []
-                        if not choices:
-                            continue
-                        reply = (choices[0].get("message", {}).get("content") or "").strip()
-                        if reply:
-                            cached_fast_model = model_name
-                            return clean_ai_text(reply)
-                except Exception as e:
-                    logging.warning(f"Таймаут/сбой быстрой модели {model_name}: {e}")
-                    if cached_fast_model == model_name:
-                        cached_fast_model = None
-                    continue
-
-    if llmf is not None:
+    # Пробуем быстрый рендер через headless браузер, если установлен; иначе отдаём SVG-карточку
+    def _render_sync() -> tuple[bytes, str]:
         try:
-            llmf_ans = await asyncio.wait_for(
-                asyncio.to_thread(_call_llmf_sync, messages, max_tokens),
-                timeout=12.0
+            from playwright.sync_api import sync_playwright
+
+            html_doc = (
+                "<!doctype html><html><body style='margin:0;background:transparent;'>"
+                f"{svg_bytes.decode('utf-8')}</body></html>"
             )
-            if llmf_ans:
-                return clean_ai_text(llmf_ans)
-        except asyncio.TimeoutError:
-            logging.warning("llmf превысил лимит 12 сек и был прерван.")
-
-    return None
-
-
-async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: str) -> str | None:
-    cfg = await get_user_settings(owner_id)
-    persona_cfg = PERSONAS.get(cfg["ai_persona"], PERSONAS["default"])
-    base_prompt = cfg["custom_prompt"].strip() if cfg["custom_prompt"].strip() else persona_cfg["prompt"]
-
-    safety_guard = (
-        "\n\nПРАВИЛА:\n"
-        "1. Отвечай собеседнику как ИИ-помощник владельца (не от лица самого владельца) максимально коротко — 1 предложение.\n"
-        "2. Без звёздочек (** или *).\n"
-        "3. На агрессию, оскорбления или незаконные темы отвечай нейтрально: «Владелец сейчас не в сети, я передам ему сообщение»."
-    )
-    system_prompt = base_prompt + safety_guard
-
-    hist = ai_history.setdefault(chat_id, [])
-    user_entry = {"role": "user", "content": f"Собеседник ({sender_tag}): {user_text}"}
-    hist.append(user_entry)
-    if len(hist) > 6:
-        hist[:] = hist[-6:]
-
-    messages = [{"role": "system", "content": system_prompt}] + hist
-    reply = await generate_llm_response(messages, max_tokens=80)
-    if reply:
-        hist.append({"role": "assistant", "content": reply})
-        return reply
-
-    if hist and hist[-1] is user_entry:
-        hist.pop()
-    return None
-
-
-async def ask_ai_direct(question: str) -> str | None:
-    messages = [
-        {"role": "system", "content": BLITZ_AI_SYSTEM_PROMPT},
-        {"role": "user", "content": question}
-    ]
-    return await generate_llm_response(messages, max_tokens=70)
-
-
-async def build_main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="📋 Команды", callback_data="cmd_cats"),
-            InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings")
-        ],
-        [
-            InlineKeyboardButton(text="💎 Тариф и подписка", callback_data="open_tariffs")
-        ]
-    ])
-
-
-def build_categories_keyboard() -> InlineKeyboardMarkup:
-    rows = []
-    cat_keys = list(COMMAND_CATEGORIES.keys())
-    for i in range(0, len(cat_keys), 2):
-        row = []
-        for key in cat_keys[i:i + 2]:
-            row.append(InlineKeyboardButton(
-                text=COMMAND_CATEGORIES[key]["title"],
-                callback_data=f"cat_{key}"
-            ))
-        rows.append(row)
-    rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def build_category_commands_keyboard(cat_key: str) -> InlineKeyboardMarkup:
-    cat = COMMAND_CATEGORIES[cat_key]
-    rows = []
-    for cmd_key, cmd_info in cat["commands"].items():
-        rows.append([InlineKeyboardButton(
-            text=cmd_info["btn"],
-            callback_data=f"cmdinfo_{cat_key}_{cmd_key}"
-        )])
-    rows.append([
-        InlineKeyboardButton(text="⬅️ К категориям", callback_data="cmd_cats"),
-        InlineKeyboardButton(text="🏠 Меню", callback_data="open_main_menu")
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def build_command_detail_keyboard(cat_key: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="⬅️ Назад к категории", callback_data=f"cat_{cat_key}"),
-            InlineKeyboardButton(text="📂 Все категории", callback_data="cmd_cats")
-        ]
-    ])
-
-
-async def build_tariffs_keyboard(owner_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"⭐️ Купить 1 месяц — {SUB_PRICE_STARS} Stars", callback_data="buy_sub_stars")],
-        [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="open_tariffs")],
-        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
-    ])
-
-
-async def build_tariffs_text(owner_id: int) -> str:
-    st = await check_subscription_status(owner_id)
-    if st["mode"] == "admin":
-        status_line = "👑 <b>Безлимитный доступ (Администратор)</b>"
-    elif st["mode"] == "paid":
-        status_line = f"✅ <b>Активна платная подписка</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
-    elif st["mode"] == "trial":
-        status_line = f"🎁 <b>Активен пробный период (5 дней)</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
-    else:
-        status_line = "🔒 <b>Пробный период (5 дней) завершён</b>\nДля продолжения работы оплатите подписку."
-
-    return (
-        f"💎 <b>Тарифы и доступ к боту</b>\n\n"
-        f"{status_line}\n\n"
-        f"📌 <b>Условия:</b>\n"
-        f"• Новым пользователям даётся <b>5 дней бесплатного теста</b>.\n"
-        f"• После окончания теста подписка стоит <b>{SUB_PRICE_STARS} ⭐️ Telegram Stars за 30 дней</b>.\n"
-        f"• Оплата происходит в 1 клик внутри Telegram, доступ активируется мгновенно."
-    )
-
-
-async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
-    cfg = await get_user_settings(owner_id)
-    del_status = "🟢 ВКЛ" if cfg["notify_deleted"] else "🔴 ВЫКЛ"
-    edit_status = "🟢 ВКЛ" if cfg["notify_edited"] else "🔴 ВЫКЛ"
-    ai_status = "🟢 ВКЛ" if cfg["ai_autoreply"] else "🔴 ВЫКЛ"
-    ai_ready = "" if (AI_API_KEY or llmf is not None) else " (нужен AI_API_KEY или llmf)"
-    persona_title = PERSONAS[cfg["ai_persona"]]["title"]
-
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🗑 Уведомления об удалении: {del_status}", callback_data="cfg_toggle_deleted")],
-        [InlineKeyboardButton(text=f"✏️ Уведомления об изменении: {edit_status}", callback_data="cfg_toggle_edited")],
-        [InlineKeyboardButton(text=f"🤖 ИИ-автоответчик: {ai_status}{ai_ready}", callback_data="cfg_toggle_ai")],
-        [InlineKeyboardButton(text=f"🎭 Характер автоответчика: {persona_title}", callback_data="cfg_cycle_persona")],
-        [InlineKeyboardButton(text=f"⏱ Задержка ИИ: {cfg['ai_idle_sec']} сек", callback_data="cfg_cycle_idle")],
-        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
-    ])
-
-
-@router.message(Command("start", "settings", "commands", "tariffs", "pay"))
-async def cmd_start(message: Message):
-    owner_id = message.from_user.id
-    await get_user_settings(owner_id)
-    txt = (message.text or "").lower()
-
-    if "settings" in txt:
-        await message.answer(
-            "⚙️ <b>Настройки профиля и Секретаря</b>\n\nВыбери параметр:",
-            reply_markup=await build_settings_keyboard(owner_id),
-            parse_mode="HTML"
-        )
-    elif "commands" in txt:
-        await message.answer(
-            "📋 <b>Категории команд</b>\n\nВыбери нужный раздел, чтобы посмотреть команды и их описание:",
-            reply_markup=build_categories_keyboard(),
-            parse_mode="HTML"
-        )
-    elif "tariffs" in txt or "pay" in txt:
-        await message.answer(
-            await build_tariffs_text(owner_id),
-            reply_markup=await build_tariffs_keyboard(owner_id),
-            parse_mode="HTML"
-        )
-    else:
-        st = await check_subscription_status(owner_id)
-        badge = (
-            "👑 Безлимит" if st["mode"] == "admin"
-            else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
-            else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
-            else "🔒 Тест истёк (20 ⭐️/мес)"
-        )
-        await message.answer(
-            f"👋 <b>Главное меню</b>\n"
-            f"Статус доступа: <b>{badge}</b>\n\n"
-            f"Выбери раздел ниже:",
-            reply_markup=await build_main_menu_keyboard(),
-            parse_mode="HTML"
-        )
-
-
-@router.callback_query(F.data == "buy_sub_stars")
-async def handle_buy_sub_stars(callback: CallbackQuery):
-    owner_id = callback.from_user.id
-    await callback.answer()
-    await bot.send_invoice(
-        chat_id=owner_id,
-        title="Подписка на Бизнес-Секретаря (30 дней)",
-        description="Полный доступ ко всем командам, ИИ-автоответчику, слежке за удалёнными сообщениями, стикерам и мини-играм на 30 дней.",
-        payload=f"sub_30d_{owner_id}",
-        currency="XTR",
-        prices=[LabeledPrice(label="Подписка на 1 месяц", amount=SUB_PRICE_STARS)],
-    )
-
-
-@router.pre_checkout_query()
-async def handle_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-    await pre_checkout_query.answer(ok=True)
-
-
-@router.message(F.successful_payment)
-async def handle_successful_payment(message: Message):
-    owner_id = message.from_user.id
-    payload = message.successful_payment.invoice_payload or ""
-    if payload.startswith("sub_30d_"):
-        new_until = await grant_subscription_days(owner_id, 30)
-        rem = format_time_left(new_until - time.time())
-        await message.answer(
-            f"🎉 <b>Оплата прошла успешно!</b>\n\n"
-            f"Подписка активирована на 30 дней (осталось: <b>{rem}</b>).\n"
-            f"Все функции бота в бизнес-чатах снова доступны!",
-            reply_markup=await build_main_menu_keyboard(),
-            parse_mode="HTML"
-        )
-
-
-@router.callback_query(
-    F.data.in_({"open_main_menu", "open_settings", "cmd_cats", "open_tariffs"})
-    | F.data.startswith("cat_")
-    | F.data.startswith("cmdinfo_")
-    | F.data.startswith("cfg_")
-)
-async def handle_menu_and_settings(callback: CallbackQuery):
-    owner_id = callback.from_user.id
-    data = callback.data
-
-    if data == "open_main_menu":
-        st = await check_subscription_status(owner_id)
-        badge = (
-            "👑 Безлимит" if st["mode"] == "admin"
-            else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
-            else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
-            else "🔒 Тест истёк (20 ⭐️/мес)"
-        )
-        await callback.message.edit_text(
-            f"👋 <b>Главное меню</b>\n"
-            f"Статус доступа: <b>{badge}</b>\n\n"
-            f"Выбери нужный раздел:",
-            reply_markup=await build_main_menu_keyboard(),
-            parse_mode="HTML"
-        )
-        await callback.answer()
-        return
-
-    if data == "open_tariffs":
-        await callback.message.edit_text(
-            await build_tariffs_text(owner_id),
-            reply_markup=await build_tariffs_keyboard(owner_id),
-            parse_mode="HTML"
-        )
-        await callback.answer()
-        return
-
-    if data == "cmd_cats":
-        await callback.message.edit_text(
-            "📋 <b>Категории команд</b>\n\nВыбери категорию:",
-            reply_markup=build_categories_keyboard(),
-            parse_mode="HTML"
-        )
-        await callback.answer()
-        return
-
-    if data.startswith("cat_"):
-        cat_key = data.split("_", 1)[1]
-        cat = COMMAND_CATEGORIES.get(cat_key)
-        if not cat:
-            await callback.answer("Категория не найдена.")
-            return
-        await callback.message.edit_text(
-            f"<b>{cat['title']}</b>\n"
-            f"<i>{cat['desc']}</i>\n\n"
-            f"Нажми на нужную команду, чтобы открыть её описание и пример:",
-            reply_markup=build_category_commands_keyboard(cat_key),
-            parse_mode="HTML"
-        )
-        await callback.answer()
-        return
-
-    if data.startswith("cmdinfo_"):
-        parts = data.split("_", 2)
-        if len(parts) < 3:
-            await callback.answer()
-            return
-        cat_key, cmd_key = parts[1], parts[2]
-        cat = COMMAND_CATEGORIES.get(cat_key)
-        cmd_info = cat["commands"].get(cmd_key) if cat else None
-        if not cmd_info:
-            await callback.answer("Команда не найдена.")
-            return
-        await callback.message.edit_text(
-            f"📌 <b>Команда:</b> <code>{escape_html(cmd_info['syntax'])}</code>\n"
-            f"📂 <b>Категория:</b> {cat['title']}\n\n"
-            f"📝 <b>Описание:</b>\n{escape_html(cmd_info['desc'])}\n\n"
-            f"💡 <b>Пример использования:</b>\n<code>{escape_html(cmd_info['example'])}</code>",
-            reply_markup=build_command_detail_keyboard(cat_key),
-            parse_mode="HTML"
-        )
-        await callback.answer()
-        return
-
-    if data == "open_settings":
-        cfg = await get_user_settings(owner_id)
-        p_title = PERSONAS[cfg["ai_persona"]]["title"]
-        await callback.message.edit_text(
-            f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
-            f"Характер ИИ: <b>{p_title}</b>\n"
-            f"Задержка ИИ: <b>{cfg['ai_idle_sec']} сек</b>",
-            reply_markup=await build_settings_keyboard(owner_id),
-            parse_mode="HTML"
-        )
-        await callback.answer()
-        return
-
-    cfg = await get_user_settings(owner_id)
-    if data == "cfg_toggle_deleted":
-        await update_user_setting(owner_id, "notify_deleted", 0 if cfg["notify_deleted"] else 1)
-    elif data == "cfg_toggle_edited":
-        await update_user_setting(owner_id, "notify_edited", 0 if cfg["notify_edited"] else 1)
-    elif data == "cfg_toggle_ai":
-        if not AI_API_KEY and llmf is None and not cfg["ai_autoreply"]:
-            await callback.answer("⚠️ Задай AI_API_KEY или установи llmf!", show_alert=True)
-            return
-        await update_user_setting(owner_id, "ai_autoreply", 0 if cfg["ai_autoreply"] else 1)
-    elif data == "cfg_cycle_persona":
-        cur_p = cfg["ai_persona"]
-        nxt_p = PERSONA_ORDER[(PERSONA_ORDER.index(cur_p) + 1) % len(PERSONA_ORDER)]
-        await update_user_setting(owner_id, "ai_persona", nxt_p)
-    elif data == "cfg_cycle_idle":
-        steps = [0, 15, 30, 60, 180, 300]
-        cur = cfg["ai_idle_sec"]
-        nxt = steps[(steps.index(cur) + 1) % len(steps)] if cur in steps else 60
-        await update_user_setting(owner_id, "ai_idle_sec", nxt)
-
-    updated = await get_user_settings(owner_id)
-    p_title = PERSONAS[updated["ai_persona"]]["title"]
-    await callback.message.edit_text(
-        f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
-        f"Характер ИИ: <b>{p_title}</b>\n"
-        f"Задержка ИИ: <b>{updated['ai_idle_sec']} сек</b>",
-        reply_markup=await build_settings_keyboard(owner_id),
-        parse_mode="HTML"
-    )
-    await callback.answer("Сохранено ✅")
-
-
-async def safe_edit_text(msg: Message, text: str, parse_mode: str | None = None):
-    try:
-        if parse_mode:
-            await msg.edit_text(text, parse_mode=parse_mode)
-        else:
-            await msg.edit_text(text)
-    except Exception as e:
-        logging.debug(f"Пропуск edit_text: {e}")
-
-
-def escape_html(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-async def run_typing_animation(message: Message, mode: str, target_text: str):
-    try:
-        safe_target = escape_html(target_text)
-        msg = await message.answer("✨ <i>Инициализация...</i>", parse_mode="HTML")
-        await asyncio.sleep(0.35)
-
-        if mode == "f":
-            n = len(target_text)
-            steps = min(n, 14)
-            for s in range(1, steps + 1):
-                cut = max(1, round(n * s / steps))
-                part = escape_html(target_text[:cut])
-                cursor = "█" if s % 2 == 1 else "▌"
-                if cut < n:
-                    await safe_edit_text(msg, f"⌨️ <code>{part}{cursor}</code>", parse_mode="HTML")
-                    await asyncio.sleep(0.38)
-            await safe_edit_text(msg, f"💬 <b>{safe_target}</b>", parse_mode="HTML")
-
-        elif mode == "hack":
-            cipher_chars = "01#$%&@*!?/\\=+<>~^"
-            n = len(target_text)
-            frames = 10
-            for frame in range(1, frames + 1):
-                unlocked = int(n * (frame - 1) / frames)
-                bar_filled = int(10 * frame / frames)
-                bar = "▰" * bar_filled + "▱" * (10 - bar_filled)
-                pct = int(100 * frame / frames)
-
-                built = []
-                for idx, ch in enumerate(target_text):
-                    if idx < unlocked or ch == " ":
-                        built.append(ch)
-                    else:
-                        built.append(random.choice(cipher_chars))
-                scrambled = escape_html("".join(built))
-                await safe_edit_text(
-                    msg,
-                    f"🖥 <b>[DECRYPTING {pct}%]</b> <code>{bar}</code>\n"
-                    f"<code>&gt; {scrambled}</code>",
-                    parse_mode="HTML"
-                )
-                await asyncio.sleep(0.42)
-
-            await safe_edit_text(
-                msg,
-                f"🔓 <b>[ACCESS GRANTED]</b>\n<b>{safe_target}</b>",
-                parse_mode="HTML"
-            )
-
-        elif mode == "wave":
-            n = len(target_text)
-            frames = 10
-            for frame in range(frames):
-                center = int((frame / max(1, frames - 1)) * (n - 1))
-                out = []
-                for idx, ch in enumerate(target_text):
-                    dist = abs(idx - center)
-                    if ch.isalpha():
-                        out.append(ch.upper() if dist <= 1 else ch.lower())
-                    else:
-                        out.append(ch)
-                waved = escape_html("".join(out))
-                left_sp = "·" * (frame % 4)
-                right_sp = "·" * (3 - (frame % 4))
-                await safe_edit_text(
-                    msg,
-                    f"🌊 {left_sp} <b>{waved}</b> {right_sp} 🌊",
-                    parse_mode="HTML"
-                )
-                await asyncio.sleep(0.38)
-            await safe_edit_text(msg, f"✨ <b>{safe_target}</b> ✨", parse_mode="HTML")
-
-        elif mode == "love":
-            hearts = ["❤️", "💖", "💗", "💓", "💘"]
-            non_space = [i for i, c in enumerate(target_text) if c != " "]
-            random.shuffle(non_space)
-
-            steps = min(len(non_space), 6) if non_space else 1
-            for s in range(1, steps + 1):
-                limit = round(len(non_space) * s / steps)
-                replaced = set(non_space[:limit])
-                chars = []
-                for idx, ch in enumerate(target_text):
-                    if idx in replaced:
-                        chars.append(hearts[(idx + s) % len(hearts)])
-                    else:
-                        chars.append(escape_html(ch))
-                await safe_edit_text(msg, f"<b>{''.join(chars)}</b>", parse_mode="HTML")
-                await asyncio.sleep(0.40)
-
-            for s in range(steps - 1, 0, -1):
-                limit = round(len(non_space) * s / steps)
-                replaced = set(non_space[:limit])
-                chars = []
-                for idx, ch in enumerate(target_text):
-                    if idx in replaced:
-                        chars.append(hearts[(idx + s) % len(hearts)])
-                    else:
-                        chars.append(escape_html(ch))
-                await safe_edit_text(msg, f"<b>{''.join(chars)}</b>", parse_mode="HTML")
-                await asyncio.sleep(0.38)
-
-            await safe_edit_text(msg, f"❤️ <b>{safe_target}</b> ❤️", parse_mode="HTML")
-
-        elif mode == "glitch":
-            glitch_pool = "▓▒░█▄▀■□⚡✖"
-            for frame in range(7):
-                corrupted = []
-                for ch in target_text:
-                    if ch == " ":
-                        corrupted.append("   " if frame % 2 == 0 else " ")
-                    elif random.random() < 0.35:
-                        corrupted.append(random.choice(glitch_pool))
-                    else:
-                        corrupted.append(ch.upper() if random.random() < 0.5 else ch.lower())
-                line = escape_html("".join(corrupted))
-                prefix = "⚡ [ERR_0x9F]" if frame % 2 == 0 else "⚠️ [SIGNAL_LOST]"
-                await safe_edit_text(
-                    msg,
-                    f"<code>{prefix}</code>\n<code>{line}</code>",
-                    parse_mode="HTML"
-                )
-                await asyncio.sleep(0.40)
-            await safe_edit_text(msg, f"⚡ <b>{safe_target}</b>", parse_mode="HTML")
-    except Exception as e:
-        logging.warning(f"Ошибка анимации {mode}: {e}")
-
-
-async def troll_edit_loop(bot_instance: Bot, conn_id: str, chat_id: int, msg_id: int, original_text: str, style: str):
-    def transform(s: str, step: int) -> str:
-        if style == "anime":
-            words = s.split()
-            stuttered = [f"{w[0]}-{w}" if (len(w) > 2 and random.random() < 0.65) else w for w in words]
-            suffixes = [" н-ня~ 🌸", " с-сенпай... 👉👈", " уву~ ✨", " б-бака!! 😳", " >w<"]
-            return " ".join(stuttered) + random.choice(suffixes)
-        if style == "boomer":
-            prefixes = ["Ох, спина болит... ", "Вот в наше время такого не было: ", "Кхм-кхм, слушай сюда: "]
-            return random.choice(prefixes) + s.lower() + " ...тьфу ты, молодёжь 👴"
-        if style == "caps":
-            endings = ["!!1!", " ААААА!!", " Я НЕ КРИЧУ!!", " 😱🔥"]
-            return s.upper() + random.choice(endings)
-
-        emojis = ["🤡", "💀", "🔥", "👹", "🤪", "💩"]
-        marks = ["̷", "̸", "̶"]
-        out = []
-        for ch in s:
-            if ch == " ":
-                out.append(f" {random.choice(emojis)} " if random.random() < 0.35 else " ")
-            else:
-                c = ch.upper() if random.random() < 0.5 else ch.lower()
-                if step >= 2 and random.random() < 0.4:
-                    c += random.choice(marks)
-                out.append(c)
-        return f"{random.choice(emojis)} {''.join(out)} {random.choice(emojis)}"
-
-    for step in range(1, 5):
-        await asyncio.sleep(0.7)
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+                page = browser.new_page(viewport={"width": 520, "height": 420}, device_scale_factor=2)
+                page.set_content(html_doc, wait_until="domcontentloaded")
+                png = page.locator("svg").screenshot(type="png")
+                browser.close()
+            return png, "quote.png"
+        except Exception:
+            return svg_bytes, "quote.svg"
+
+    data, filename = await asyncio.to_thread(_render_sync)
+    if filename == "quote.png":
         try:
-            await bot_instance.edit_message_text(
-                business_connection_id=conn_id,
-                chat_id=chat_id,
-                message_id=msg_id,
-                text=transform(original_text, step)[:4000]
-            )
-        except Exception as e:
-            logging.warning(f"Ошибка edit_message_text в тролле: {e}")
-            break
+            cached_png.write_bytes(data)
+        except Exception:
+            pass
+    return data, filename
 
 
-_CALC_OPS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
+async def handle_quote_command(message: Message) -> None:
+    target_msg = message.reply_to_message
+    if target_msg and (target_msg.text or target_msg.caption):
+        quote_text = (target_msg.text or target_msg.caption or "").strip()
+        author = target_msg.from_user.full_name if target_msg.from_user else "Участник"
+    else:
+        raw = (message.text or "").strip()
+        parts = raw.split(maxsplit=1)
+        quote_text = parts[1].strip() if len(parts) > 1 else ""
+        author = message.from_user.full_name if message.from_user else "Участник"
 
+    if not quote_text:
+        await message.answer("Ответь командой <code>.q</code> на сообщение или напиши <code>.q текст</code>.", parse_mode="HTML")
+        return
 
-def _eval_calc_ast(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return node.value
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _CALC_OPS:
-        return _CALC_OPS[type(node.op)](_eval_calc_ast(node.operand))
-    if isinstance(node, ast.BinOp) and type(node.op) in _CALC_OPS:
-        left = _eval_calc_ast(node.left)
-        right = _eval_calc_ast(node.right)
-        if isinstance(node.op, ast.Div) and right == 0:
-            raise ZeroDivisionError
-        return _CALC_OPS[type(node.op)](left, right)
-    raise ValueError("Invalid expression")
+    status_msg = await message.answer("🎨 Собираю карточку цитаты...")
+    render_task = asyncio.create_task(_render_quote_image_bytes(author, quote_text))
 
-
-def build_calc_keyboard() -> InlineKeyboardMarkup:
-    buttons = [
-        [("C", "calc_C"), ("⌫", "calc_back"), ("(", "calc_("), (")", "calc_)")],
-        [("7", "calc_7"), ("8", "calc_8"), ("9", "calc_9"), ("÷", "calc_/")],
-        [("4", "calc_4"), ("5", "calc_5"), ("6", "calc_6"), ("×", "calc_*")],
-        [("1", "calc_1"), ("2", "calc_2"), ("3", "calc_3"), ("−", "calc_-")],
-        [("0", "calc_0"), (".", "calc_."), ("=", "calc_="), ("+", "calc_+")]
+    frames = [
+        "🎨 Собираю карточку цитаты •",
+        "🎨 Подбираю шрифт и рамку ••",
+        "✨ Выравниваю строки •••",
     ]
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in buttons]
-    )
+    idx = 0
+    while not render_task.done():
+        try:
+            await status_msg.edit_text(frames[idx % len(frames)])
+        except Exception:
+            pass
+        idx += 1
+        await asyncio.sleep(0.45)
 
+    img_bytes, filename = await render_task
+    STATE["stats"]["quotes_generated"] = int(STATE["stats"].get("quotes_generated", 0)) + 1
+    save_state(STATE)
 
-def safe_eval_calc(expr: str) -> str:
-    expr = expr.strip()
-    if not expr:
-        return "Ошибка"
     try:
-        tree = ast.parse(expr, mode="eval")
-        res = _eval_calc_ast(tree.body)
-        if isinstance(res, float):
-            res = round(res, 8)
-            if res.is_integer():
-                res = int(res)
-        return str(res)
+        await status_msg.delete()
     except Exception:
-        return "Ошибка"
+        pass
+
+    await message.answer_document(
+        BufferedInputFile(img_bytes, filename=filename),
+        caption=f"💬 <b>{author}</b>",
+        parse_mode="HTML",
+    )
 
 
-@router.business_connection()
-async def on_business_connection(connection: BusinessConnection):
-    owner_id = connection.user.id
-    business_owners[connection.id] = owner_id
-    await get_user_settings(owner_id)
-    st = await check_subscription_status(owner_id)
-    logging.info(f"✅ Бот подключен: {connection.user.full_name} (ID: {owner_id})")
-    try:
-        sub_note = (
-            f"🎁 Активирован бесплатный тест на <b>5 дней</b> (осталось {format_time_left(st['remaining'])})."
-            if st["mode"] == "trial"
-            else f"✅ Активна подписка (осталось {format_time_left(st['remaining'])})."
-            if st["mode"] in ("paid", "admin")
-            else f"🔒 Пробный период истёк. Оформи подписку за <b>{SUB_PRICE_STARS} ⭐️/мес</b>."
-        )
-        await bot.send_message(
-            chat_id=owner_id,
-            text=f"✅ Бизнес-аккаунт подключён!\n{sub_note}\n\nВыбери действие в меню:",
-            reply_markup=await build_main_menu_keyboard(),
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        logging.warning(f"Не удалось отправить меню в ЛС: {e}")
+# =====================================================================
+# 4. ЗАПРОС К GROQ (УВЕЛИЧЕННЫЙ ТАЙМАУТ + РАЗВЁРНУТЫЕ ЖИВЫЕ ОТВЕТЫ)
+# =====================================================================
+def _call_groq_sync(prompt: str) -> str:
+    if not AI_API_KEY:
+        return "Ключ AI_API_KEY сейчас не настроен в настройках сервиса."
+
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {AI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Ты живой, разговорчивый собеседник в Telegram. "
+                    "Отвечай по делу, естественно и развёрнуто (обычно 2–4 осмысленных предложения), "
+                    "не отвечай одним словом вроде «Да», «Ок» или «Понял», если вопрос требует объяснения или мнения. "
+                    "Никогда не упоминай внутренний код, библиотеки или системные настройки."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.75,
+        "max_tokens": 500,
+    }
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=45)
+            resp.raise_for_status()
+            data = resp.json()
+            content = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "")
+                .strip()
+            )
+            if not content:
+                return "Пока не смог сформулировать ответ, попробуй переформулировать запрос."
+            if len(content.split()) <= 1 and len(content) < 15:
+                return f"{content} — уточни, что именно тебя интересует, и разберём подробнее."
+            return content
+        except Exception as exc:
+            last_err = exc
+            logger.warning("Попытка запроса к ИИ #%s не удалась: %s", attempt + 1, exc)
+            time.sleep(1.0)
+
+    return "Сервис ответов сейчас перегружен и не успел отдать ответ. Попробуй ещё раз через минуту."
 
 
-@router.business_message()
-async def handle_business_message(message: Message, bot: Bot):
-    if not message.business_connection_id:
-        return
+async def ask_ai(prompt: str) -> str:
+    STATE["stats"]["ai_requests"] = int(STATE["stats"].get("ai_requests", 0)) + 1
+    save_state(STATE)
+    return await asyncio.to_thread(_call_groq_sync, prompt)
 
-    conn_id = message.business_connection_id
-    owner_id = await get_owner_id(bot, conn_id)
-    if not owner_id:
-        return
 
-    cfg = await get_user_settings(owner_id)
-    chat_id = message.chat.id
-    user_id = message.from_user.id if message.from_user else None
-    user_name = message.from_user.full_name if message.from_user else "Юзер"
-    sender_tag = f"@{message.from_user.username}" if (message.from_user and message.from_user.username) else user_name
-    chat_title = message.chat.full_name or message.chat.title or str(chat_id)
-    content = message.text or message.caption
+# =====================================================================
+# 5. КОМАНДЫ .roll, .choose, .l, .troll, .stats, .access
+# =====================================================================
+def _heart_frame(text: str) -> str:
+    clean = text.strip()
+    border = "💖" * min(14, max(4, len(clean) // 2 + 2))
+    return f"{border}\n❤️ {clean} ❤️\n{border}"
+
+
+async def handle_utility_and_admin_commands(message: Message) -> bool:
     text = (message.text or "").strip()
-    text_lower = text.lower()
-    now_ts = time.time()
+    lower = text.lower()
+    uid = message.from_user.id if message.from_user else 0
 
-    sub_status = await check_subscription_status(owner_id)
-    if not sub_status["active"]:
-        if user_id == owner_id and text_lower.startswith("."):
-            await safe_delete_business_msg(bot, conn_id, message.message_id)
-            if now_ts - expired_notified_owners.get(owner_id, 0) > 60:
-                expired_notified_owners[owner_id] = now_ts
-                try:
-                    await bot.send_message(
-                        chat_id=owner_id,
-                        text=await build_tariffs_text(owner_id),
-                        reply_markup=await build_tariffs_keyboard(owner_id),
-                        parse_mode="HTML"
-                    )
-                except Exception:
-                    pass
-        return
-
-    if user_id == owner_id and not text_lower.startswith(".afk"):
-        last_owner_seen[owner_id] = now_ts
-        afk_cur = await get_afk_status(owner_id)
-        if afk_cur["is_afk"]:
-            away_sec = max(0, int(now_ts - afk_cur["since_ts"])) if afk_cur["since_ts"] else 0
-            await set_afk_status(owner_id, False, "", 0.0)
-            afk_notified_chats.clear()
-            await message.answer(
-                f"👋 С возвращением! Режим AFK выключен (был в отходе {format_duration(away_sec)}).",
-                parse_mode="HTML"
-            )
-
-    if content or message.photo or message.video or message.voice or message.sticker or message.document:
-        if not content:
-            if message.photo:
-                content = "[Фото]"
-            elif message.video:
-                content = "[Видео]"
-            elif message.voice:
-                content = "[Голосовое сообщение]"
-            elif message.sticker:
-                content = f"[Стикер {message.sticker.emoji or ''}]".strip()
-            elif message.document:
-                content = f"[Файл: {message.document.file_name or 'документ'}]"
-            else:
-                content = "[Медиафайл]"
-
-        await db_execute(
-            "INSERT INTO cached_messages (conn_id, chat_id, message_id, text, user_id, user_name, chat_title, timestamp) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(conn_id, message_id) DO UPDATE SET text = excluded.text, timestamp = excluded.timestamp",
-            (conn_id, chat_id, message.message_id, content, user_id, user_name, chat_title, now_ts)
-        )
-
-    ttl = await get_chat_ttl(chat_id)
-    if ttl > 0 and user_id != owner_id:
-        await db_execute(
-            "INSERT INTO scheduled_deletes (conn_id, chat_id, message_id, delete_at) VALUES (?, ?, ?, ?)",
-            (conn_id, chat_id, message.message_id, now_ts + ttl)
-        )
-
-    if user_id == owner_id and chat_id in troll_mode:
-        if now_ts > troll_mode[chat_id]["expires"]:
-            del troll_mode[chat_id]
-        elif text and not text_lower.startswith("."):
-            style = troll_mode[chat_id]["style"]
-            asyncio.create_task(troll_edit_loop(bot, conn_id, chat_id, message.message_id, text, style))
-            return
-
-    if await handle_game_text(message, owner_id):
-        return
-
-    if user_id == owner_id:
-        if text_lower == ".help":
-            await safe_delete_business_msg(bot, conn_id, message.message_id)
+    # .roll [макс]
+    if lower == ".roll" or lower.startswith(".roll "):
+        parts = text.split(maxsplit=1)
+        max_val = 100
+        if len(parts) > 1:
             try:
-                await bot.send_message(
-                    chat_id=owner_id,
-                    text="📋 <b>Категории команд</b>\n\nВыбери нужный раздел:",
-                    reply_markup=build_categories_keyboard(),
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-            return
-
-        elif text_lower.startswith(".ai "):
-            question = text[4:].strip()
-            if not question:
-                await message.answer("❌ Напиши вопрос после команды: <code>.ai сколько цифр в числе пи?</code>", parse_mode="HTML")
-                return
-            wait_msg = await message.answer("⚡ <i>Отвечаю...</i>", parse_mode="HTML")
-            answer = await ask_ai_direct(question)
-            if answer:
-                await safe_edit_text(
-                    wait_msg,
-                    f"🤖 {escape_html(answer)}",
-                    parse_mode="HTML"
-                )
-            else:
-                await safe_edit_text(
-                    wait_msg,
-                    "⚠️ ИИ не успел ответить. Проверь ключ Groq в <code>AI_API_KEY</code>.",
-                    parse_mode="HTML"
-                )
-            return
-
-        elif text_lower.startswith(".autoreply"):
-            parts = text_lower.split(maxsplit=1)
-            arg = parts[1].strip() if len(parts) > 1 else ""
-            if arg in ("on", "вкл", "1"):
-                await update_user_setting(owner_id, "ai_autoreply", 1)
-                await message.answer("🤖 ИИ-автоответчик в ЛС <b>включён</b>.", parse_mode="HTML")
-            elif arg in ("off", "выкл", "0"):
-                await update_user_setting(owner_id, "ai_autoreply", 0)
-                await message.answer("🔴 ИИ-автоответчик в ЛС <b>выключен</b>.", parse_mode="HTML")
-            else:
-                st = "включён 🟢" if cfg["ai_autoreply"] else "выключен 🔴"
-                await message.answer(
-                    f"🤖 Статус ИИ-автоответчика: <b>{st}</b>\n"
-                    f"Управление: <code>.autoreply on</code> или <code>.autoreply off</code>",
-                    parse_mode="HTML"
-                )
-            return
-
-        elif text_lower.startswith(".prompt"):
-            parts = text.split(maxsplit=1)
-            arg = parts[1].strip() if len(parts) > 1 else ""
-            if not arg:
-                cur_p = cfg["custom_prompt"] or PERSONAS[cfg["ai_persona"]]["prompt"]
-                await message.answer(
-                    f"📝 <b>Текущий промпт автоответчика:</b>\n<code>{escape_html(cur_p)}</code>\n\n"
-                    f"Изменить: <code>.prompt Отвечай коротко...</code>\n"
-                    f"Сбросить: <code>.prompt reset</code>",
-                    parse_mode="HTML"
-                )
-            elif arg.lower() in ("reset", "сброс", "default"):
-                await update_user_setting(owner_id, "custom_prompt", "")
-                await message.answer("♻️ Промпт автоответчика сброшен на стандартный.", parse_mode="HTML")
-            else:
-                await update_user_setting(owner_id, "custom_prompt", arg)
-                await message.answer(
-                    f"✅ Новый промпт автоответчика сохранён:\n<code>{escape_html(arg)}</code>",
-                    parse_mode="HTML"
-                )
-            return
-
-        elif text_lower.startswith(".afk"):
-            parts = text.split(maxsplit=1)
-            reason = parts[1].strip() if len(parts) > 1 else ""
-            await set_afk_status(owner_id, True, reason, now_ts)
-            afk_notified_chats.clear()
-            reason_line = f"\nПричина: <i>{escape_html(reason)}</i>" if reason else ""
-            await message.answer(f"💤 Режим <b>AFK включён</b>.{reason_line}", parse_mode="HTML")
-            return
-
-        elif text_lower == ".unafk":
-            await set_afk_status(owner_id, False, "", 0.0)
-            afk_notified_chats.clear()
-            await message.answer("✅ Режим <b>AFK выключен</b>.", parse_mode="HTML")
-            return
-
-        elif text_lower.startswith(".note "):
-            parts = text.split(maxsplit=2)
-            if len(parts) < 3:
-                await message.answer("❌ Формат: <code>.note имя текст заметки</code>", parse_mode="HTML")
-                return
-            n_name, n_body = parts[1].strip().lower(), parts[2].strip()
-            await upsert_note(chat_id, n_name, n_body)
-            await message.answer(f"📌 Заметка <code>{escape_html(n_name)}</code> сохранена.", parse_mode="HTML")
-            return
-
-        elif text_lower.startswith(".get "):
-            parts = text.split(maxsplit=1)
-            if len(parts) < 2:
-                await message.answer("❌ Формат: <code>.get имя</code>", parse_mode="HTML")
-                return
-            n_name = parts[1].strip().lower()
-            content_note = await get_note(chat_id, n_name)
-            if content_note is None:
-                await message.answer(f"⚠️ Заметка <code>{escape_html(n_name)}</code> не найдена.", parse_mode="HTML")
-            else:
-                await message.answer(f"📌 <b>{escape_html(n_name)}</b>:\n{escape_html(content_note)}", parse_mode="HTML")
-            return
-
-        elif text_lower == ".notes":
-            names = await list_notes(chat_id)
-            if not names:
-                await message.answer("📭 В этом чате пока нет заметок.")
-            else:
-                listed = "\n".join(f"• <code>{escape_html(n)}</code>" for n in names)
-                await message.answer(f"🗂 <b>Заметки чата:</b>\n{listed}", parse_mode="HTML")
-            return
-
-        elif text_lower.startswith(".delnote "):
-            parts = text.split(maxsplit=1)
-            if len(parts) < 2:
-                await message.answer("❌ Формат: <code>.delnote имя</code>", parse_mode="HTML")
-                return
-            n_name = parts[1].strip().lower()
-            ok = await delete_note(chat_id, n_name)
-            if ok:
-                await message.answer(f"🗑 Заметка <code>{escape_html(n_name)}</code> удалена.", parse_mode="HTML")
-            else:
-                await message.answer(f"⚠️ Заметка <code>{escape_html(n_name)}</code> не найдена.", parse_mode="HTML")
-            return
-
-        elif text_lower.startswith(".find "):
-            parts = text.split(maxsplit=1)
-            query = parts[1].strip() if len(parts) > 1 else ""
-            if not query:
-                await message.answer("❌ Формат: <code>.find слово</code>", parse_mode="HTML")
-                return
-            rows = await db_fetchall(
-                "SELECT user_name, text FROM cached_messages WHERE conn_id = ? AND chat_id = ? AND text LIKE ? ORDER BY timestamp DESC LIMIT 10",
-                (conn_id, chat_id, f"%{query}%")
-            )
-            if not rows:
-                await message.answer(f"🔎 По запросу «<code>{escape_html(query)}</code>» в кэше ничего не найдено.", parse_mode="HTML")
-            else:
-                lines = [f"🔎 <b>Найдено ({len(rows)}):</b>"]
-                for r_user, r_txt in rows:
-                    snippet = escape_html((r_txt or "").replace("\n", " ")[:90])
-                    lines.append(f"• <b>{escape_html(r_user or 'Юзер')}</b>: <code>{snippet}</code>")
-                await message.answer("\n".join(lines), parse_mode="HTML")
-            return
-
-        elif text_lower == ".stats":
-            cached_cnt_row = await db_fetchone(
-                "SELECT COUNT(*) FROM cached_messages WHERE conn_id = ? AND chat_id = ?",
-                (conn_id, chat_id)
-            )
-            sched_cnt_row = await db_fetchone(
-                "SELECT COUNT(*) FROM scheduled_deletes WHERE conn_id = ? AND chat_id = ?",
-                (conn_id, chat_id)
-            )
-            notes_cnt = len(await list_notes(chat_id))
-            cur_ttl = await get_chat_ttl(chat_id)
-            afk_st = await get_afk_status(owner_id)
-            muted_st = "да" if muted_chats.get(chat_id, False) else "нет"
-            ai_st = "вкл" if cfg["ai_autoreply"] else "выкл"
-            pw_st = "готов" if async_playwright is not None else "не установлен"
-            await message.answer(
-                f"📊 <b>Статистика чата</b>\n"
-                f"├ Сообщений в кэше: <b>{cached_cnt_row[0] if cached_cnt_row else 0}</b>\n"
-                f"├ В очереди на автоудаление: <b>{sched_cnt_row[0] if sched_cnt_row else 0}</b>\n"
-                f"├ Таймер автоудаления: <b>{format_duration(cur_ttl)}</b>\n"
-                f"├ Заметок в чате: <b>{notes_cnt}</b>\n"
-                f"├ Мут чата: <b>{muted_st}</b>\n"
-                f"├ Playwright: <b>{pw_st}</b>\n"
-                f"├ ИИ-автоответчик: <b>{ai_st}</b>\n"
-                f"└ AFK: <b>{'вкл' if afk_st['is_afk'] else 'выкл'}</b>",
-                parse_mode="HTML"
-            )
-            return
-
-        elif text_lower.startswith(".roll"):
-            parts = text.split(maxsplit=1)
-            max_num = 100
-            if len(parts) > 1 and parts[1].strip().isdigit():
-                max_num = max(2, min(int(parts[1].strip()), 1_000_000))
-            await message.answer(f"🎲 Выпало число: <b>{random.randint(1, max_num)}</b> (1–{max_num})", parse_mode="HTML")
-            return
-
-        elif text_lower.startswith(".choose "):
-            raw_opts = text[8:].strip()
-            options = [o.strip() for o in raw_opts.split(",") if o.strip()]
-            if len(options) < 2:
-                await message.answer("❌ Укажи минимум 2 варианта через запятую: <code>.choose пицца, бургер, суши</code>", parse_mode="HTML")
-                return
-            await message.answer(f"🎯 Выбираю: <b>{escape_html(random.choice(options))}</b>", parse_mode="HTML")
-            return
-
-        elif text_lower.startswith(".autodel"):
-            parts = text.split(maxsplit=1)
-            if len(parts) < 2:
-                cur_ttl = await get_chat_ttl(chat_id)
-                await message.answer(
-                    f"⏳ Текущий таймер автоудаления входящих: <b>{format_duration(cur_ttl)}</b>\n"
-                    f"Пример: <code>.autodel 1h</code>, <code>.autodel 1d</code>, <code>.autodel off</code>",
-                    parse_mode="HTML"
-                )
-                return
-            seconds = parse_duration(parts[1])
-            if seconds is None:
-                await message.answer("❌ Неверный формат. Используй <code>10s</code>, <code>30m</code>, <code>1h</code>, <code>1d</code> или <code>off</code>.", parse_mode="HTML")
-                return
-            await set_chat_ttl(chat_id, seconds)
-            if seconds == 0:
-                await message.answer("🗑 Автоудаление входящих сообщений в этом чате <b>выключено</b>.", parse_mode="HTML")
-            else:
-                await message.answer(f"⏳ Автоудаление входящих сообщений включено: через <b>{format_duration(seconds)}</b>.", parse_mode="HTML")
-            return
-
-        elif text_lower == ".clear_all":
-            rows = await db_fetchall(
-                "SELECT message_id FROM cached_messages WHERE conn_id = ? AND chat_id = ?",
-                (conn_id, chat_id)
-            )
-            msg_ids = [int(r[0]) for r in rows]
-            if message.message_id not in msg_ids:
-                msg_ids.append(message.message_id)
-
-            deleted_ok = 0
-            for i in range(0, len(msg_ids), 50):
-                chunk = msg_ids[i:i + 50]
-                try:
-                    await bot.delete_business_messages(
-                        business_connection_id=conn_id,
-                        message_ids=chunk
-                    )
-                    deleted_ok += len(chunk)
-                except Exception as e:
-                    logging.warning(f"Частичная ошибка при .clear_all в чате {chat_id}: {e}")
-
-            await db_execute("DELETE FROM cached_messages WHERE conn_id = ? AND chat_id = ?", (conn_id, chat_id))
-            await db_execute("DELETE FROM scheduled_deletes WHERE conn_id = ? AND chat_id = ?", (conn_id, chat_id))
-            await message.answer(
-                f"🧹 История чата в кэше очищена, отправлен запрос на удаление {deleted_ok} сообщений.",
-                parse_mode="HTML"
-            )
-            return
-
-        elif text_lower == ".calc":
-            await safe_delete_business_msg(bot, conn_id, message.message_id)
-            calc_state[chat_id] = {"expr": "", "owner_id": owner_id}
-            await message.answer("🧮 <b>Калькулятор</b>\n<code>0</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
-            return
-
-        elif text_lower == ".q":
-            await safe_delete_business_msg(bot, conn_id, message.message_id)
-            replied = message.reply_to_message
-            if not replied:
-                await message.answer("❌ Ответь командой <code>.q</code> на сообщение, чтобы сделать стикер.", parse_mode="HTML")
-                return
-            q_author = replied.from_user.full_name if replied.from_user else "Цитата"
-            q_text = replied.text or replied.caption or "[Медиа]"
-
-            avatar_b64 = None
-            if replied.from_user:
-                try:
-                    photos = await bot.get_user_profile_photos(replied.from_user.id, limit=1)
-                    if photos.total_count > 0:
-                        file_id = photos.photos[0][0].file_id
-                        tg_file = await bot.get_file(file_id)
-                        bio = io.BytesIO()
-                        await bot.download_file(tg_file.file_path, destination=bio)
-                        avatar_b64 = base64.b64encode(bio.getvalue()).decode("ascii")
-                except Exception:
-                    avatar_b64 = None
-
-            webp_bytes = await render_quote_sticker(q_author, q_text, avatar_b64=avatar_b64)
-            await message.answer_sticker(BufferedInputFile(webp_bytes, filename="quote.webp"))
-            return
-
-        elif text_lower == ".mute":
-            muted_chats[chat_id] = True
-            await message.answer("🔇 Мут включён.")
-            return
-
-        elif text_lower == ".unmute":
-            muted_chats[chat_id] = False
-            await message.answer("🔊 Мут выключен.")
-            return
-
-        elif text_lower.startswith(".troll"):
-            parts = text_lower.split(maxsplit=1)
-            style = parts[1].strip() if len(parts) > 1 and parts[1].strip() in ("anime", "boomer", "caps") else "classic"
-            troll_mode[chat_id] = {"expires": now_ts + 30, "style": style}
-            names = {"classic": "классический", "anime": "аниме 🌸", "boomer": "дед 👴", "caps": "капс 😱"}
-            await message.answer(f"🤡 Режим Тролля (<b>{names[style]}</b>) включён на 30 секунд!", parse_mode="HTML")
-            return
-
-        elif text_lower.startswith(".spam "):
-            parts = text.split(maxsplit=2)
-            if len(parts) < 3:
-                await message.answer("❌ Формат: .spam 5 Привет")
-                return
-            try:
-                count = min(max(int(parts[1]), 1), 50)
-                spam_text = parts[2]
+                parsed = int(parts[1].strip())
+                if 1 <= parsed <= 1_000_000_000:
+                    max_val = parsed
             except ValueError:
-                return
+                pass
+        rolled = random.randint(1, max_val)
+        await message.answer(f"🎲 Выпало число: <b>{rolled}</b> (от 1 до {max_val})", parse_mode="HTML")
+        return True
 
-            await safe_delete_business_msg(bot, conn_id, message.message_id)
-            status_msg = await message.answer(f"📤 Отправка: [░░░░░░░░░░] 0% (0/{count})")
-            update_step = max(1, count // 4)
+    # .choose вариант1, вариант2, вариант3
+    if lower.startswith(".choose "):
+        raw_opts = text.split(maxsplit=1)[1]
+        options = [opt.strip() for opt in raw_opts.split(",") if opt.strip()]
+        if len(options) < 2:
+            await message.answer("Укажи минимум два варианта через запятую: <code>.choose пицца, роллы</code>", parse_mode="HTML")
+            return True
+        picked = random.choice(options)
+        await message.answer(f"🎯 Выбираю: <b>{picked}</b>", parse_mode="HTML")
+        return True
 
-            for i in range(1, count + 1):
-                try:
-                    await message.answer(spam_text)
-                    await asyncio.sleep(0.03)
-                except Exception:
-                    await asyncio.sleep(1.0)
+    # .l [текст] — рамка из сердечек
+    if lower.startswith(".l "):
+        body = text.split(maxsplit=1)[1].strip()
+        if body:
+            await message.answer(_heart_frame(body))
+        return True
 
-                if i % update_step == 0 or i == count:
-                    percent = int((i / count) * 100)
-                    filled = int(10 * i / count)
-                    bar = "█" * filled + "░" * (10 - filled)
-                    try:
-                        await status_msg.edit_text(f"📤 Отправка: [{bar}] {percent}% ({i}/{count})")
-                    except Exception:
-                        pass
+    # .troll <mode> [секунды] — настройка стиля и длительности для пользователя по реплаю или по ID
+    if lower.startswith(".troll"):
+        if not is_owner(uid):
+            return True
+        tokens = text.split()
+        if len(tokens) < 2:
+            cur_sec = STATE.get("troll_default_seconds", 30)
+            await message.answer(
+                f"Использование: <code>.troll anime|boomer|caps [секунды]</code> (ответом на сообщение).\n"
+                f"Текущая длительность по умолчанию: <b>{cur_sec} сек</b>.",
+                parse_mode="HTML",
+            )
+            return True
 
-            await asyncio.sleep(0.4)
-            await safe_delete_business_msg(bot, conn_id, status_msg.message_id)
-            return
+        mode = tokens[1].lower()
+        if mode in ("off", "stop"):
+            target_uid = message.reply_to_message.from_user.id if (message.reply_to_message and message.reply_to_message.from_user) else None
+            if target_uid and str(target_uid) in STATE.get("active_trolls", {}):
+                STATE["active_trolls"].pop(str(target_uid), None)
+                save_state(STATE)
+                await message.answer("Режим изменённого стиля для пользователя отключён.")
+            else:
+                STATE["active_trolls"].clear()
+                save_state(STATE)
+                await message.answer("Все активные стили отключены.")
+            return True
 
-        elif text_lower.startswith(".l "):
-            heart_text = text[3:].strip()
-            if heart_text:
-                await safe_delete_business_msg(bot, conn_id, message.message_id)
-                await message.answer(make_heart_text(heart_text))
-            return
+        if mode not in ("anime", "boomer", "caps"):
+            await message.answer("Доступные стили: <code>anime</code>, <code>boomer</code>, <code>caps</code>, <code>off</code>.", parse_mode="HTML")
+            return True
 
-        for cmd_prefix, mode in [(".f ", "f"), (".hack ", "hack"), (".wave ", "wave"), (".love ", "love"), (".glitch ", "glitch")]:
-            if text_lower.startswith(cmd_prefix):
-                anim_text = text[len(cmd_prefix):].strip()
-                if anim_text:
-                    await safe_delete_business_msg(bot, conn_id, message.message_id)
-                    asyncio.create_task(run_typing_animation(message, mode, anim_text))
-                return
+        seconds = int(STATE.get("troll_default_seconds", 30))
+        if len(tokens) >= 3:
+            try:
+                sec_val = int(tokens[2])
+                if sec_val >= 5:
+                    seconds = sec_val
+            except ValueError:
+                pass
 
-    if muted_chats.get(chat_id, False) and user_id != owner_id:
-        await safe_delete_business_msg(bot, conn_id, message.message_id)
-        return
+        # Если есть текст прямо в команде (например ".troll anime привет"), преобразуем сразу
+        inline_sample = " ".join(tokens[2:]) if (len(tokens) >= 3 and not tokens[2].isdigit()) else ""
+        if inline_sample and not message.reply_to_message:
+            await message.answer(transform_troll_text(inline_sample, mode))
+            return True
 
-    afk_st = await get_afk_status(owner_id)
-    if user_id != owner_id and afk_st["is_afk"] and chat_id not in afk_notified_chats:
-        afk_notified_chats[chat_id] = True
-        away_sec = max(0, int(now_ts - afk_st["since_ts"])) if afk_st["since_ts"] else 0
-        reason_part = f"\nПричина: <i>{escape_html(afk_st['reason'])}</i>" if afk_st["reason"] else ""
+        target_user = message.reply_to_message.from_user if message.reply_to_message else None
+        if target_user:
+            STATE["active_trolls"][str(target_user.id)] = {
+                "mode": mode,
+                "expires_at": time.time() + seconds,
+                "chat_id": message.chat.id,
+            }
+            save_state(STATE)
+            await message.answer(
+                f"Стиль <b>{mode}</b> включён для <b>{target_user.full_name}</b> на <b>{seconds} сек</b>.",
+                parse_mode="HTML",
+            )
+        else:
+            STATE["troll_default_seconds"] = seconds
+            save_state(STATE)
+            await message.answer(
+                f"Длительность по умолчанию для стиля <b>{mode}</b> установлена: <b>{seconds} сек</b>.\n"
+                f"Ответь командой <code>.troll {mode} {seconds}</code> на сообщение пользователя, чтобы применить к нему.",
+                parse_mode="HTML",
+            )
+        return True
+
+    # .access <user_id> <days> — выдать или проверить доступ пользователя на N дней
+    if lower.startswith(".access"):
+        if not is_owner(uid):
+            return True
+        parts = text.split()
+        if len(parts) < 3:
+            await message.answer("Формат: <code>.access &lt;user_id&gt; &lt;дней&gt;</code>", parse_mode="HTML")
+            return True
+        try:
+            target_id = int(parts[1])
+            days = int(parts[2])
+        except ValueError:
+            await message.answer("ID и количество дней должны быть числами.")
+            return True
+
+        if days <= 0:
+            STATE["user_access"].pop(str(target_id), None)
+            save_state(STATE)
+            await message.answer(f"Доступ для пользователя <code>{target_id}</code> снят.", parse_mode="HTML")
+            return True
+
+        expires_at = time.time() + days * 86400
+        STATE["user_access"][str(target_id)] = {
+            "days": days,
+            "expires_at": expires_at,
+            "granted_by": uid,
+        }
+        save_state(STATE)
         await message.answer(
-            f"💤 Владелец сейчас в AFK (уже {format_duration(away_sec)}).{reason_part}",
-            parse_mode="HTML"
+            f"Доступ выдан пользователю <code>{target_id}</code> на <b>{days} дн.</b>",
+            parse_mode="HTML",
         )
+        return True
 
-    if user_id != owner_id and text and cfg["ai_autoreply"]:
-        idle = now_ts - last_owner_seen.get(owner_id, 0)
-        if afk_st["is_afk"] or idle >= cfg["ai_idle_sec"]:
-            ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
-            if ai_reply:
-                p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
-                await message.answer(f"{p_icon} {ai_reply}")
+    # .stats — без упоминания технических инструментов/кода
+    if lower == ".stats":
+        st = STATE.get("stats", {})
+        active_users = sum(
+            1 for _, v in STATE.get("user_access", {}).items()
+            if float(v.get("expires_at", 0)) > time.time()
+        )
+        auto_st = "включён" if STATE.get("auto_reply_enabled", True) else "выключен"
+        await message.answer(
+            f"📊 <b>Статистика сервиса</b>\n\n"
+            f"• Создано карточек цитат: <b>{st.get('quotes_generated', 0)}</b>\n"
+            f"• Ответов помощника: <b>{st.get('ai_requests', 0)}</b>\n"
+            f"• Автоответов отправлено: <b>{st.get('auto_replies_sent', 0)}</b>\n"
+            f"• Активных подписок: <b>{active_users}</b>\n"
+            f"• Автоответчик: <b>{auto_st}</b>",
+            parse_mode="HTML",
+        )
+        return True
+
+    # .q
+    if lower == ".q" or lower.startswith(".q "):
+        await handle_quote_command(message)
+        return True
+
+    return False
 
 
-@router.callback_query(F.data.startswith("calc_"))
-async def handle_calc_callbacks(callback: CallbackQuery):
-    try:
-        chat_id = callback.message.chat.id
-        state = calc_state.get(chat_id)
-        if not state:
-            state = {"expr": "", "owner_id": callback.from_user.id}
-            calc_state[chat_id] = state
+# =====================================================================
+# 6. КОРРЕКТНЫЙ АВТООТВЕТЧИК (ТОЛЬКО КОГДА ВЛАДЕЛЕЦ РЕАЛЬНО НЕ В ЧАТЕ)
+# =====================================================================
+OWNER_AWAY_THRESHOLD_SEC = 45.0
+AUTO_REPLY_COOLDOWN_SEC = 180.0
 
-        if callback.from_user.id != state["owner_id"]:
-            await callback.answer("Это калькулятор владельца чата!", show_alert=True)
+
+def _owner_is_away_from_chat(chat_id: int) -> bool:
+    now = time.time()
+    last_in_this_chat = owner_last_seen_chat.get(chat_id, 0.0)
+    # Если владелец писал в этом чате меньше 45 секунд назад — он на месте, молчим
+    if (now - last_in_this_chat) < OWNER_AWAY_THRESHOLD_SEC:
+        return False
+
+    # Если владелец активно пишет в других чатах в последние 20 сек, но не в этом — считаем что он в другом чате
+    if (now - owner_last_seen_global) < 20.0 and (now - last_in_this_chat) >= 20.0:
+        return True
+
+    return (now - last_in_this_chat) >= OWNER_AWAY_THRESHOLD_SEC
+
+
+async def _maybe_auto_reply(message: Message) -> None:
+    if not STATE.get("auto_reply_enabled", True):
+        return
+    if not message.from_user or message.from_user.is_bot:
+        return
+    uid = message.from_user.id
+    if OWNER_ID and uid == OWNER_ID:
+        return
+    if message.chat.type not in ("private", "group", "supergroup"):
+        return
+
+    chat_id = message.chat.id
+    if not _owner_is_away_from_chat(chat_id):
+        return
+
+    key = (chat_id, uid)
+    now = time.time()
+    if now - auto_reply_cooldown.get(key, 0.0) < AUTO_REPLY_COOLDOWN_SEC:
+        return
+
+    auto_reply_cooldown[key] = now
+    STATE["stats"]["auto_replies_sent"] = int(STATE["stats"].get("auto_replies_sent", 0)) + 1
+    save_state(STATE)
+
+    reply_text = str(STATE.get("auto_reply_text") or "Сейчас отошёл от чата, отвечу чуть позже.")
+    await message.answer(reply_text)
+
+
+# =====================================================================
+# 7. ХЕНДЛЕРЫ AIOGRAM
+# =====================================================================
+@router.message(CommandStart())
+async def cmd_start(message: Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and await handle_bs_dm_start(message, parts[1].strip()):
+        return
+
+    uid = message.from_user.id if message.from_user else 0
+    ok, days_left = has_active_access(uid)
+    access_line = f"Доступ активен: осталось ~{days_left} дн." if ok else "Базовый режим открыт."
+
+    await message.answer(
+        f"Привет! Я на связи.\n{access_line}\n\n"
+        "Доступные команды:\n"
+        "• <code>.q</code> — карточка-цитата\n"
+        "• <code>.roll [макс]</code> — случайное число\n"
+        "• <code>.choose а, б</code> — выбор варианта\n"
+        "• <code>.l текст</code> — рамка из сердечек\n"
+        "• Игры: <code>.x</code>, <code>.s</code>, <code>.w</code>, <code>.duel</code>, <code>.b</code>, <code>.rps</code>, <code>.or</code>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("ai"))
+async def cmd_ai(message: Message):
+    query = (message.text or "").split(maxsplit=1)
+    prompt = query[1].strip() if len(query) > 1 else ""
+    if not prompt:
+        await message.answer("Напиши вопрос после <code>/ai</code>.", parse_mode="HTML")
+        return
+    answer = await ask_ai(prompt)
+    await animate_text_reply(message, answer, style=STATE.get("typing_anim_style", "smooth"))
+
+
+@router.message(F.text)
+async def on_text_message(message: Message):
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    chat_id = message.chat.id
+    now = time.time()
+
+    # Отмечаем активность владельца только при его реальных сообщениях (не от бота)
+    if OWNER_ID and uid == OWNER_ID and not message.from_user.is_bot:
+        owner_last_seen_chat[chat_id] = now
+        owner_last_seen_global = now
+
+    # Если для пользователя активен стиль .troll — преобразуем его текст 1 раз
+    troll_mode = get_active_troll_mode(uid, chat_id)
+    if troll_mode and not (message.text or "").startswith("."):
+        transformed = transform_troll_text(message.text or "", troll_mode)
+        if transformed and transformed != message.text:
+            await message.answer(transformed)
             return
 
-        token = callback.data.split("_", 1)[1]
-        expr = state["expr"]
-
-        if token == "C":
-            expr = ""
-        elif token == "back":
-            expr = expr[:-1]
-        elif token == "=":
-            expr = safe_eval_calc(expr)
-            if expr == "Ошибка":
-                state["expr"] = ""
-                await callback.message.edit_text("🧮 <b>Калькулятор</b>\n<code>Ошибка вычисления</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
-                await callback.answer()
-                return
-        else:
-            if len(expr) < 28:
-                expr += token
-
-        state["expr"] = expr
-        display = expr if expr else "0"
-        await callback.message.edit_text(f"🧮 <b>Калькулятор</b>\n<code>{display}</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
-        await callback.answer()
-    except Exception as e:
-        logging.error(f"Ошибка в калькуляторе: {e}")
-        await callback.answer("⚠️ Ошибка калькулятора", show_alert=True)
-
-
-@router.edited_business_message()
-async def handle_edited_business_message(message: Message, bot: Bot):
-    if not message.business_connection_id:
-        return
-    conn_id = message.business_connection_id
-    owner_id = await get_owner_id(bot, conn_id)
-    if not owner_id:
+    if await handle_game_text(message, OWNER_ID):
         return
 
-    sub_status = await check_subscription_status(owner_id)
-    if not sub_status["active"]:
+    if await handle_utility_and_admin_commands(message):
         return
 
-    cfg = await get_user_settings(owner_id)
-    row = await db_fetchone(
-        "SELECT text, user_name, chat_title FROM cached_messages WHERE conn_id = ? AND message_id = ?",
-        (conn_id, message.message_id)
-    )
-    old_text = row[0] if row else "(не было в кэше)"
-    new_text = message.text or message.caption or "(медиа/без текста)"
-    who = row[1] if row else (message.from_user.full_name if message.from_user else "Неизвестно")
-    chat_title = row[2] if row else (message.chat.full_name or message.chat.title or str(message.chat.id))
-
-    if cfg["notify_edited"] and old_text != new_text:
-        try:
-            await bot.send_message(
-                chat_id=owner_id,
-                text=(
-                    f"✏️ <b>Сообщение изменено</b>\n"
-                    f"💬 Чат: {escape_html(chat_title)}\n"
-                    f"👤 Кто: {escape_html(who)}\n"
-                    f"📝 Было: <code>{escape_html(old_text[:400])}</code>\n"
-                    f"🆕 Стало: <code>{escape_html(new_text[:400])}</code>"
-                ),
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            logging.error(f"Ошибка отправки лога редактирования: {e}")
-
-    await db_execute(
-        "INSERT INTO cached_messages (conn_id, chat_id, message_id, text, user_id, user_name, chat_title, timestamp) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT(conn_id, message_id) DO UPDATE SET text = excluded.text, timestamp = excluded.timestamp",
-        (
-            conn_id, message.chat.id, message.message_id, new_text,
-            message.from_user.id if message.from_user else None,
-            who, chat_title, time.time()
-        )
-    )
+    await _maybe_auto_reply(message)
 
 
-@router.deleted_business_messages()
-async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: Bot):
-    if not event.business_connection_id:
-        return
-    conn_id = event.business_connection_id
-    owner_id = await get_owner_id(bot, conn_id)
-    if not owner_id:
-        return
-
-    sub_status = await check_subscription_status(owner_id)
-    if not sub_status["active"]:
-        return
-
-    cfg = await get_user_settings(owner_id)
-    chat_obj = getattr(event, "chat", None)
-    chat_title = (chat_obj.full_name or chat_obj.title or str(chat_obj.id)) if chat_obj else "Чат"
-
-    for msg_id in event.message_ids:
-        row = await db_fetchone(
-            "SELECT text, user_name, chat_title FROM cached_messages WHERE conn_id = ? AND message_id = ?",
-            (conn_id, msg_id)
-        )
-        await db_execute("DELETE FROM cached_messages WHERE conn_id = ? AND message_id = ?", (conn_id, msg_id))
-        await db_execute("DELETE FROM scheduled_deletes WHERE conn_id = ? AND message_id = ?", (conn_id, msg_id))
-
-        if not cfg["notify_deleted"]:
-            continue
-
-        if row:
-            text_info = (row[0] or "")[:400]
-            who = row[1] or "Неизвестно"
-            c_title = row[2] or chat_title
-        else:
-            text_info = "(сообщение было отправлено до запуска/перезапуска бота)"
-            who = "Неизвестно"
-            c_title = chat_title
-
-        try:
-            await bot.send_message(
-                chat_id=owner_id,
-                text=(
-                    f"🗑 <b>Сообщение удалено</b>\n"
-                    f"💬 Чат: {escape_html(c_title)}\n"
-                    f"👤 Кто: {escape_html(who)}\n"
-                    f"📝 Текст: <code>{escape_html(text_info)}</code>"
-                ),
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            logging.error(f"Ошибка отправки лога удаления: {e}")
+@router.callback_query()
+async def on_misc_callback(callback: CallbackQuery):
+    await callback.answer()
 
 
-async def main():
-    logging.info("Бот запущен...")
-    asyncio.create_task(autodelete_worker(bot))
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN / BOT_KEY в переменных окружения.")
+
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+    dp.include_router(games_router)
+    dp.include_router(router)
+
+    logger.info("Бот запущен. Каталог данных: %s", DATA_DIR)
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
