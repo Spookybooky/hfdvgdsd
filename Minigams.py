@@ -1,4 +1,5 @@
 import asyncio
+import html as html_lib
 import logging
 import random
 from aiogram import Router, F
@@ -33,8 +34,8 @@ def format_user_tag(user) -> str:
     if not user:
         return "Игрок"
     if getattr(user, "username", None):
-        return f"@{user.username}"
-    return f"<b>{user.full_name}</b>"
+        return f"@{html_lib.escape(user.username)}"
+    return f"<b>{html_lib.escape(user.full_name or 'Игрок')}</b>"
 
 
 def format_victory_banner(game_title: str, winner_tag: str, loser_tag: str = "", extra: str = "") -> str:
@@ -48,8 +49,7 @@ def format_victory_banner(game_title: str, winner_tag: str, loser_tag: str = "",
     if extra:
         lines.append(f"📊 {extra}")
     lines.append("━━━━━━━━━━━━━━━━━━")
-    return "
-".join(lines)
+    return "\n".join(lines)
 
 
 def format_draw_banner(game_title: str, p1_tag: str, p2_tag: str, extra: str = "") -> str:
@@ -61,8 +61,7 @@ def format_draw_banner(game_title: str, p1_tag: str, p2_tag: str, extra: str = "
     if extra:
         lines.append(f"📊 {extra}")
     lines.append("━━━━━━━━━━━━━━━━━━")
-    return "
-".join(lines)
+    return "\n".join(lines)
 
 
 def get_next_letter(word: str) -> str:
@@ -188,11 +187,10 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             await message.answer("❌ Пиши только <b>одно</b> существительное без пробелов!", parse_mode="HTML")
             return True
 
-        candidate = raw_tokens[0].strip(".,!?:;"'()[]-").replace("ё", "е")
+        candidate = raw_tokens[0].strip(".,!?:;\"'()[]-").replace("ё", "е")
         if not is_valid_russian_word(candidate):
             await message.answer(
-                f"❌ «<b>{candidate}</b>» не похоже на полноценное слово (минимум 3 буквы, с гласными).
-"
+                f"❌ «<b>{html_lib.escape(candidate)}</b>» не похоже на полноценное слово (минимум 3 буквы, с гласными).\n"
                 f"Назови слово на букву «<b>{expected_letter.upper()}</b>» (стоп: <code>.w stop</code>).",
                 parse_mode="HTML"
             )
@@ -207,7 +205,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
 
         if candidate in game["used"]:
             await message.answer(
-                f"⚠️ Слово «<b>{candidate.capitalize()}</b>» уже было! Придумай другое на «<b>{expected_letter.upper()}</b>».",
+                f"⚠️ Слово «<b>{html_lib.escape(candidate.capitalize())}</b>» уже было! Придумай другое на «<b>{expected_letter.upper()}</b>».",
                 parse_mode="HTML"
             )
             return True
@@ -224,8 +222,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             nxt_tag = game["p1_tag"]
 
         await message.answer(
-            f"✅ Слово <b>{candidate.capitalize()}</b> принято! (Всего слов: {len(game['used'])})
-"
+            f"✅ Слово <b>{html_lib.escape(candidate.capitalize())}</b> принято! (Всего слов: {len(game['used'])})\n"
             f"👉 Следующий ход: {nxt_tag} на букву «<b>{next_char}</b>»",
             parse_mode="HTML"
         )
@@ -246,8 +243,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             InlineKeyboardButton(text="🦅 Орёл", callback_data="or_p1_heads"),
             InlineKeyboardButton(text="🪙 Решка", callback_data="or_p1_tails")
         ]])
-        await message.answer(f"🪙 <b>Орёл или Решка</b>
-{p1_tag} выбирает сторону:", reply_markup=kb, parse_mode="HTML")
+        await message.answer(f"🪙 <b>Орёл или Решка</b>\n{p1_tag} выбирает сторону:", reply_markup=kb, parse_mode="HTML")
         return True
 
     elif text_lower == ".b":
@@ -257,8 +253,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             "scores": {"p1": 0, "p2": 0}, "round": 1
         }
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎲 Бросить кубик", callback_data="b_p1")]])
-        await message.answer(f"🎲 <b>Кости (до 3 побед) — Раунд 1</b>
-Бросает {p1_tag}:", reply_markup=kb, parse_mode="HTML")
+        await message.answer(f"🎲 <b>Кости (до 3 побед) — Раунд 1</b>\nБросает {p1_tag}:", reply_markup=kb, parse_mode="HTML")
         return True
 
     elif text_lower == ".rps":
@@ -271,8 +266,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             InlineKeyboardButton(text="✂️", callback_data="rps_p1_scissors"),
             InlineKeyboardButton(text="📄", callback_data="rps_p1_paper")
         ]])
-        await message.answer(f"✊✌️✋ <b>Камень, ножницы, бумага</b>
-Первый выбор делает {p1_tag}:", reply_markup=kb, parse_mode="HTML")
+        await message.answer(f"✊✌️✋ <b>Камень, ножницы, бумага</b>\nПервый выбор делает {p1_tag}:", reply_markup=kb, parse_mode="HTML")
         return True
 
     elif text_lower == ".duel":
@@ -282,8 +276,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
         }
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🤝 Принять дуэль", callback_data="duel_join")]])
         await message.answer(
-            f"🤠 <b>Ковбойская дуэль!</b>
-{p1_tag} вызывает на дуэль! Соперник, жми кнопку:",
+            f"🤠 <b>Ковбойская дуэль!</b>\n{p1_tag} вызывает на дуэль! Соперник, жми кнопку:",
             reply_markup=kb, parse_mode="HTML"
         )
         return True
@@ -303,10 +296,8 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
         }
         next_char = get_next_letter(start_word).upper()
         await message.answer(
-            f"🔤 <b>Игра в Слова!</b> ({p1_tag} 🆚 Соперник)
-"
-            f"Стартовое слово: <b>{start_word.capitalize()}</b>
-"
+            f"🔤 <b>Игра в Слова!</b> ({p1_tag} 🆚 Соперник)\n"
+            f"Стартовое слово: <b>{start_word.capitalize()}</b>\n"
             f"👉 Первым отвечает <b>соперник</b> на букву «<b>{next_char}</b>» (стоп: <code>.w stop</code>)",
             parse_mode="HTML"
         )
@@ -321,8 +312,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             "turn_role": "p1", "turn_symbol": "❌"
         }
         await message.answer(
-            f"❌⭕ <b>Крестики-нолики</b>
-Ход {p1_tag} (❌):",
+            f"❌⭕ <b>Крестики-нолики</b>\nХод {p1_tag} (❌):",
             reply_markup=build_ttt_keyboard(board), parse_mode="HTML"
         )
         return True
@@ -338,8 +328,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             "turn_role": "p1"
         }
         await message.answer(
-            f"🚢 <b>Морской бой (5×5) — Расстановка флота</b>
-"
+            f"🚢 <b>Морской бой (5×5) — Расстановка флота</b>\n"
             f"Игрок {p1_tag}, расставь <b>4 корабля</b> на поле (0/4) и нажми «✅ Готово»:",
             reply_markup=build_bs_setup_keyboard(set(), 5),
             parse_mode="HTML"
@@ -387,8 +376,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
                     session_id = state["session"]
 
                     await callback.message.edit_text(
-                        f"🤠 <b>Дуэль:</b> {state['p1_tag']}  🆚  {state['p2_tag']}
-"
+                        f"🤠 <b>Дуэль:</b> {state['p1_tag']}  🆚  {state['p2_tag']}\n"
                         f"⏳ Руки на кобуру... Ждите сигнал <b>ОГОНЬ!</b>",
                         parse_mode="HTML"
                     )
@@ -406,8 +394,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
                             ]])
                             try:
                                 await msg.edit_text(
-                                    f"🔥 <b>ОГОНЬ! ЖМИ НА КУРОК!</b>
-{st['p1_tag']}  🆚  {st['p2_tag']}",
+                                    f"🔥 <b>ОГОНЬ! ЖМИ НА КУРОК!</b>\n{st['p1_tag']}  🆚  {st['p2_tag']}",
                                     reply_markup=kb, parse_mode="HTML"
                                 )
                             except Exception:
@@ -476,10 +463,8 @@ async def handle_game_callbacks(callback: CallbackQuery):
                     if phase == "setup_p1":
                         state["phase"] = "setup_p2"
                         await callback.message.edit_text(
-                            f"🚢 <b>Морской бой (5×5) — Расстановка флота</b>
-"
-                            f"✅ {state['p1_tag']} расставил флот!
-"
+                            f"🚢 <b>Морской бой (5×5) — Расстановка флота</b>\n"
+                            f"✅ {state['p1_tag']} расставил флот!\n"
                             f"Теперь <b>соперник</b> расставляет <b>4 корабля</b> (0/4) и жмёт «✅ Готово»:",
                             reply_markup=build_bs_setup_keyboard(set(), size),
                             parse_mode="HTML"
@@ -488,10 +473,8 @@ async def handle_game_callbacks(callback: CallbackQuery):
                         state["phase"] = "battle"
                         state["turn_role"] = "p1"
                         await callback.message.edit_text(
-                            f"⚔️ <b>Морской бой начался!</b>
-"
-                            f"{state['p1_tag']}  🆚  {state['p2_tag']}
-"
+                            f"⚔️ <b>Морской бой начался!</b>\n"
+                            f"{state['p1_tag']}  🆚  {state['p2_tag']}\n"
                             f"🎯 Стреляет {state['p1_tag']} (поле соперника):",
                             reply_markup=build_bs_battle_keyboard(state["p1_hits"], state["p1_misses"], size),
                             parse_mode="HTML"
@@ -510,8 +493,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
 
                 who_tag = state["p1_tag"] if phase == "setup_p1" else state["p2_tag"]
                 await callback.message.edit_text(
-                    f"🚢 <b>Морской бой (5×5) — Расстановка флота</b>
-"
+                    f"🚢 <b>Морской бой (5×5) — Расстановка флота</b>\n"
                     f"Игрок {who_tag}, выбрано кораблей: <b>{len(ships)}/4</b>",
                     reply_markup=build_bs_setup_keyboard(ships, size),
                     parse_mode="HTML"
@@ -520,7 +502,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
                 return
 
             # --- Проверка очереди для остальных ходов ---
-            allowed, err_msg = can_player_act(state, clicker_id)
+            allowed, err_msg = can_player_act(state, clicker)
             if not allowed:
                 await callback.answer(err_msg, show_alert=True)
                 return
@@ -575,10 +557,8 @@ async def handle_game_callbacks(callback: CallbackQuery):
                 next_misses = state["p2_misses"] if state["turn_role"] == "p2" else state["p1_misses"]
 
                 await callback.message.edit_text(
-                    f"🚢 <b>Морской бой</b> | {shooter_tag}: {shot_res}
-"
-                    f"Кораблей у {defender_tag} осталось: <b>{left}/4</b>
-"
+                    f"🚢 <b>Морской бой</b> | {shooter_tag}: {shot_res}\n"
+                    f"Кораблей у {defender_tag} осталось: <b>{left}/4</b>\n"
                     f"🎯 Следующий выстрел: {next_tag}",
                     reply_markup=build_bs_battle_keyboard(next_hits, next_misses, size),
                     parse_mode="HTML"
@@ -598,8 +578,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
                         InlineKeyboardButton(text="🪙 Решка", callback_data="or_p2_tails")
                     ]])
                     await callback.message.edit_text(
-                        f"🪙 {state['p1_tag']} выбрал: <b>{names[choice]}</b>
-Теперь выбирает <b>соперник</b>:",
+                        f"🪙 {state['p1_tag']} выбрал: <b>{names[choice]}</b>\nТеперь выбирает <b>соперник</b>:",
                         reply_markup=kb, parse_mode="HTML"
                     )
                 elif data.startswith("or_p2_"):
@@ -628,10 +607,8 @@ async def handle_game_callbacks(callback: CallbackQuery):
                     state["turn"] = "p2"
                     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎲 Бросить кубик", callback_data="b_p2")]])
                     await callback.message.edit_text(
-                        f"🎲 <b>Кости — Раунд {state['round']}</b> | Счёт {state['scores']['p1']}:{state['scores']['p2']}
-"
-                        f"{state['p1_tag']} выбросил: <b>{state['p1']}</b>
-Бросает <b>соперник</b>:",
+                        f"🎲 <b>Кости — Раунд {state['round']}</b> | Счёт {state['scores']['p1']}:{state['scores']['p2']}\n"
+                        f"{state['p1_tag']} выбросил: <b>{state['p1']}</b>\nБросает <b>соперник</b>:",
                         reply_markup=kb, parse_mode="HTML"
                     )
                 elif data == "b_p2":
@@ -660,10 +637,8 @@ async def handle_game_callbacks(callback: CallbackQuery):
                         state["turn"] = "p1"
                         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎲 Бросить кубик", callback_data="b_p1")]])
                         await callback.message.edit_text(
-                            f"🎲 Бросок: {p1_t} (<b>{p1}</b>) vs {p2_t} (<b>{p2}</b>) — {r_msg}
-"
-                            f"Счёт: <b>{s1} : {s2}</b> (до 3 побед)
-Раунд {state['round']} — бросает {p1_t}:",
+                            f"🎲 Бросок: {p1_t} (<b>{p1}</b>) vs {p2_t} (<b>{p2}</b>) — {r_msg}\n"
+                            f"Счёт: <b>{s1} : {s2}</b> (до 3 побед)\nРаунд {state['round']} — бросает {p1_t}:",
                             reply_markup=kb, parse_mode="HTML"
                         )
                 await callback.answer()
@@ -680,8 +655,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
                         InlineKeyboardButton(text="📄", callback_data="rps_p2_paper")
                     ]])
                     await callback.message.edit_text(
-                        f"✊✌️✋ {state['p1_tag']} сделал выбор!
-Теперь выбирает <b>соперник</b>:",
+                        f"✊✌️✋ {state['p1_tag']} сделал выбор!\nТеперь выбирает <b>соперник</b>:",
                         reply_markup=kb, parse_mode="HTML"
                     )
                 elif data.startswith("rps_p2_"):
@@ -733,8 +707,7 @@ async def handle_game_callbacks(callback: CallbackQuery):
                     else:
                         state["turn_role"], state["turn_symbol"], nxt = "p1", "❌", f"{p1_t} (❌)"
                     await callback.message.edit_text(
-                        f"❌⭕ <b>Крестики-нолики</b>
-Ход: {nxt}",
+                        f"❌⭕ <b>Крестики-нолики</b>\nХод: {nxt}",
                         reply_markup=build_ttt_keyboard(board), parse_mode="HTML"
                     )
                 await callback.answer()
