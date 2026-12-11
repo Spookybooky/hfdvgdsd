@@ -1,4 +1,4 @@
-code = r'''import asyncio
+import asyncio
 import random
 import time
 from aiogram import Router, F
