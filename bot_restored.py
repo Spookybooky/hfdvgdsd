@@ -49,7 +49,7 @@ DB_PATH = os.getenv("DB_PATH", "secretary_bot.db")
 
 # Настройки тарифа и триала
 TRIAL_SECONDS = 5 * 86400       # 5 дней бесплатного теста
-SUB_PRICE_STARS = 20            # 20 Telegram Stars за месяц
+SUB_PRICE_STARS = 1            # 20 Telegram Stars за месяц
 SUB_PERIOD_SECONDS = 30 * 86400 # 30 дней
 
 # Необязательный список бесплатных админов через запятую в env (например: ADMIN_IDS="12345,67890")
