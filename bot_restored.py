@@ -60,9 +60,10 @@ if _is_groq:
     FAST_AI_MODELS = [
         m for m in [
             _env_model,
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "qwen/qwen3-32b",
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+            "minimaxai/minimax-m2.7",
         ] if m
     ]
 else:
