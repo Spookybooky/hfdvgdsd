@@ -216,20 +216,20 @@ COMMAND_CATEGORIES = {
             "ai": {
                 "btn": ".ai — Спросить ИИ",
                 "syntax": ".ai [вопрос]",
-                "desc": "Моментально отвечает на любой вопрос прямо в чате без лишней воды.",
+                "desc": "Отвечает на любой вопрос прямо в чате без лишней воды.",
                 "example": ".ai сколько цифр в числе пи?"
             },
             "autoreply": {
                 "btn": ".autoreply — Автоответчик",
                 "syntax": ".autoreply on / off",
-                "desc": "Включает или выключает ИИ-секретаря, который отвечает собеседникам, пока тебя нет.",
+                "desc": "Включает или выключает ИИ-секретаря, который общается с собеседниками, пока тебя нет.",
                 "example": ".autoreply on"
             },
             "prompt": {
                 "btn": ".prompt — Свой промпт",
                 "syntax": ".prompt [текст] / .prompt reset",
                 "desc": "Задаёт собственный характер или инструкцию для ИИ-автоответчика.",
-                "example": ".prompt Отвечай максимально коротко и по делу"
+                "example": ".prompt Общайся легко и с юмором"
             },
             "afk": {
                 "btn": ".afk / .unafk — Отошёл",
@@ -310,16 +310,10 @@ COMMAND_CATEGORIES = {
                 "example": ".calc"
             },
             "anim": {
-                "btn": ".f / .hack / .wave / .love / .glitch",
-                "syntax": ".f [текст] | .hack [текст] | .wave [текст] | .love [текст] | .glitch [текст]",
-                "desc": "Анимирует твоё сообщение в реальном времени: набор, взлом, волна, сердца или глитч.",
-                "example": ".hack взламываю пентагон"
-            },
-            "anim_extra": {
-                "btn": ".matrix / .type / .shake / .neon",
-                "syntax": ".matrix [текст] | .type [текст] | .shake [текст] | .neon [текст]",
-                "desc": "Дополнительные анимации: матричный поток, печатная машинка, тряска или неон.",
-                "example": ".neon на связи"
+                "btn": ".f / .hack / .wave / .love / .glitch / .matrix / .snake / .font / .neon",
+                "syntax": ".f / .hack / .wave / .love / .glitch / .matrix / .snake / .font / .neon [текст]",
+                "desc": "Анимирует твоё сообщение в реальном времени: матричный набор, взлом, волна, сердца, глитч, матрица, змейка 🐍, перебор всех шрифтов и радужный неон.",
+                "example": ".snake привет как дела"
             },
             "heart": {
                 "btn": ".l — Сердечко с текстом",
@@ -390,31 +384,35 @@ PERSONAS = {
     "default": {
         "title": "🤖 Помощник создателя",
         "prompt": (
-            "Ты ИИ-секретарь в личной переписке Telegram. Ты общаешься НЕ от лица владельца, а как его "
-            "отдельный цифровой помощник, пока владелец отошёл или не в сети. Отвечай собеседнику максимально "
-            "коротко (1 предложение, 5–15 слов), спокойно и по делу на русском языке. "
-            "Не подыгрывай агрессии, угрозам или криминалу. Никогда не используй звёздочки ** или *."
+            "Ты живой, дружелюбный и общительный ИИ-помощник владельца аккаунта в личной переписке Telegram "
+            "(общаешься не от лица самого владельца, а как его напарник/ассистент, пока тот занят или отошёл). "
+            "Поддерживай диалог естественно и тепло: отвечай по существу на тему сообщения собеседника, можешь "
+            "задать уместный короткий встречный вопрос или поддержать разговор (1–3 коротких предложения на русском языке). "
+            "Не отделывайся сухими отписками вроде «передал владельцу», общайся по-человечески. Без звёздочек ** или *."
         )
     },
     "anime": {
         "title": "🌸 Аниме",
         "prompt": (
-            "Ты милый цифровой аниме-помощник владельца Telegram-аккаунта (не сам владелец). Отвечай собеседнику "
-            "на русском языке очень коротко (1 предложение), с лёгкими эмодзи 🌸✨, без звёздочек ** или *."
+            "Ты милый, энергичный и общительный аниме-помощник владельца Telegram-аккаунта (не сам владелец). "
+            "Поддерживай разговор с собеседником живо и дружелюбно на русском языке (1–3 коротких предложения), "
+            "интересуйся, как у него дела или о чём он хочет поболтать, с лёгкими эмодзи 🌸✨, без звёздочек ** или *."
         )
     },
     "strict": {
-        "title": "⚖️ Строгий",
+        "title": "⚖️ Деловой",
         "prompt": (
-            "Ты официальный цифровой секретарь владельца аккаунта (не сам владелец). Отвечай предельно "
-            "кратко и сухо (1 предложение): владелец недоступен, сообщение передано. Без звёздочек ** или *."
+            "Ты вежливый и тактичный деловой ассистент владельца аккаунта (не сам владелец). "
+            "Поддерживай диалог корректно и по делу (1–2 предложения): уточни суть вопроса собеседника, "
+            "помоги разобраться, если это в твоих силах, и поддержи конструктивное общение. Без звёздочек ** или *."
         )
     },
     "musk": {
         "title": "🚀 Илон Маск",
         "prompt": (
-            "Ты ИИ-ассистент владельца аккаунта в лёгком техно-стиле (не сам владелец). Отвечай максимально "
-            "коротко (1 предложение) на русском языке, без звёздочек ** или *."
+            "Ты харизматичный техно-ассистент владельца аккаунта в духе Илона Маска (не сам владелец). "
+            "Общайся живо, с лёгким юмором и интересом к собеседнику на русском языке (1–3 коротких предложения), "
+            "поддерживай беседу, без звёздочек ** или *."
         )
     }
 }
@@ -433,7 +431,6 @@ afk_notified_chats = {}
 expired_notified_owners: dict[int, float] = {}
 cached_fast_model: str | None = None
 
-# Сообщения, которые бот сам отправил/отредактировал/удалил — чтобы не спамить в ЛС самому себе
 bot_touched_messages: dict[tuple[str, int], float] = {}
 bot_deleted_messages: dict[tuple[str, int], float] = {}
 
@@ -930,17 +927,16 @@ async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | N
 
 
 BLITZ_AI_SYSTEM_PROMPT = (
-    "Ты точный и живой помощник в чате. Отвечай по делу и по существу (1–3 коротких предложения), "
-    "без воды и без односложных «Да/Ок».\n"
-    "Примеры:\n"
-    "- Вопрос: «сколько цифр в числе пи?» -> Ответ: «Бесконечно, знаки после запятой не повторяются циклично.»\n"
-    "- Вопрос: «столица Франции?» -> Ответ: «Париж.»\n"
-    "- Вопрос: «почему небо голубое?» -> Ответ: «Из-за релеевского рассеяния солнечного света в атмосфере.»\n"
-    "Пиши на русском языке, без звёздочек (** или *)."
+    "Ты точный, лаконичный и живой помощник в чате. Отвечай строго по сути вопроса — 1–2 коротких предложения.\n"
+    "ВАЖНО:\n"
+    "- Не расписывай длинные пошаговые решения, доказательства и полотна текста, особенно на хитрые или "
+    "провокационные вопросы вроде «как у тебя получилось это число?» или «распиши подробно» — дай суть в 1–2 предложения.\n"
+    "- Без вступлений («Конечно!», «Отличный вопрос!»), без списков и без markdown-звёздочек (** или *).\n"
+    "- Отвечай на русском языке."
 )
 
 
-def _call_llmf_sync(messages: list[dict], max_tokens: int = 80) -> str | None:
+def _call_llmf_sync(messages: list[dict], max_tokens: int = 120) -> str | None:
     if llmf is None:
         return None
     try:
@@ -982,7 +978,7 @@ def _call_llmf_sync(messages: list[dict], max_tokens: int = 80) -> str | None:
     return None
 
 
-async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> str | None:
+async def generate_llm_response(messages: list[dict], max_tokens: int = 140) -> str | None:
     global cached_fast_model
 
     if AI_API_KEY:
@@ -996,14 +992,14 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> s
             if m and m not in ordered_models:
                 ordered_models.append(m)
 
-        timeout = aiohttp.ClientTimeout(total=40)
+        timeout = aiohttp.ClientTimeout(total=75, connect=15, sock_read=60)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for model_name in ordered_models:
                 payload = {
                     "model": model_name,
                     "messages": messages,
                     "max_tokens": max_tokens,
-                    "temperature": 0.4,
+                    "temperature": 0.55,
                 }
                 try:
                     async with session.post(url, json=payload, headers=headers) as resp:
@@ -1022,7 +1018,7 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> s
                             cached_fast_model = model_name
                             return clean_ai_text(reply)
                 except Exception as e:
-                    logging.warning(f"Таймаут/сбой быстрой модели {model_name}: {e}")
+                    logging.warning(f"Таймаут/сбой модели {model_name}: {e}")
                     if cached_fast_model == model_name:
                         cached_fast_model = None
                     continue
@@ -1031,12 +1027,12 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 90) -> s
         try:
             llmf_ans = await asyncio.wait_for(
                 asyncio.to_thread(_call_llmf_sync, messages, max_tokens),
-                timeout=12.0
+                timeout=25.0
             )
             if llmf_ans:
                 return clean_ai_text(llmf_ans)
         except asyncio.TimeoutError:
-            logging.warning("llmf превысил лимит 12 сек и был прерван.")
+            logging.warning("llmf превысил лимит 25 сек и был прерван.")
 
     return None
 
@@ -1046,22 +1042,24 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
     persona_cfg = PERSONAS.get(cfg["ai_persona"], PERSONAS["default"])
     base_prompt = cfg["custom_prompt"].strip() if cfg["custom_prompt"].strip() else persona_cfg["prompt"]
 
-    safety_guard = (
-        "\n\nПРАВИЛА:\n"
-        "1. Отвечай собеседнику как ИИ-помощник владельца (не от лица самого владельца) максимально коротко — 1 предложение.\n"
-        "2. Без звёздочек (** или *).\n"
-        "3. На агрессию, оскорбления или незаконные темы отвечай нейтрально: «Владелец сейчас не в сети, я передам ему сообщение»."
+    dialog_rules = (
+        "\n\nПРАВИЛА ДИАЛОГА:\n"
+        "1. Общайся как живой собеседник-помощник владельца (не выдавай себя за самого владельца), "
+        "поддерживай разговор, реагируй на смысл слов собеседника и при необходимости задавай короткий вопрос в ответ (1–3 предложения).\n"
+        "2. Не пиши шаблонные отписки вроде «Владелец не в сети, я передам сообщение» на каждое сообщение — веди живую беседу.\n"
+        "3. Без звёздочек (** или *).\n"
+        "4. На прямые угрозы или незаконные запросы отвечай спокойно и нейтрально без поддержки."
     )
-    system_prompt = base_prompt + safety_guard
+    system_prompt = base_prompt + dialog_rules
 
     hist = ai_history.setdefault(chat_id, [])
     user_entry = {"role": "user", "content": f"Собеседник ({sender_tag}): {user_text}"}
     hist.append(user_entry)
-    if len(hist) > 6:
-        hist[:] = hist[-6:]
+    if len(hist) > 10:
+        hist[:] = hist[-10:]
 
     messages = [{"role": "system", "content": system_prompt}] + hist
-    reply = await generate_llm_response(messages, max_tokens=220)
+    reply = await generate_llm_response(messages, max_tokens=200)
     if reply:
         hist.append({"role": "assistant", "content": reply})
         return reply
@@ -1076,7 +1074,7 @@ async def ask_ai_direct(question: str) -> str | None:
         {"role": "system", "content": BLITZ_AI_SYSTEM_PROMPT},
         {"role": "user", "content": question}
     ]
-    return await generate_llm_response(messages, max_tokens=220)
+    return await generate_llm_response(messages, max_tokens=150)
 
 
 async def build_main_menu_keyboard() -> InlineKeyboardMarkup:
@@ -1406,6 +1404,50 @@ async def send_business_reply(message: Message, text: str, parse_mode: str | Non
     return sent
 
 
+_FONT_ALPHABETS = [
+    # Bold
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+     "𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙𝐚𝐛𝐜𝐝𝐞𝐟𝐠𝐡𝐢𝐣𝐤𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗"),
+    # Italic
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+     "𝐴𝐵𝐶𝐷𝐸𝐹𝐺𝐻𝐼𝐽𝐾𝐿𝑀𝑁𝑂𝑃𝑄𝑅𝑆𝑇𝑈𝑉𝑊𝑋𝑌𝑍𝑎𝑏𝑐𝑑𝑒𝑓𝑔ℎ𝑖𝑗𝑘𝑙𝑚𝑛𝑜𝑝𝑞𝑟𝑠𝑡𝑢𝑣𝑤𝑥𝑦𝑧"),
+    # Bold Italic
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+     "𝑨𝑩𝑪𝑫𝑬𝑭𝑮𝑯𝑰𝑱𝑲𝑳𝑴𝑵𝑶𝑷𝑸𝑹𝑺𝑻𝑼𝑽𝑾𝑿𝒀𝒁𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝒍𝒎𝒏𝒐𝒑𝒒𝒓𝒔𝒕𝒖𝒗𝒘𝒙𝒚𝒛"),
+    # Script / Calligraphic
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+     "𝒜ℬ𝒞𝒟ℰℱ𝒢ℋℐ𝒥𝒦ℒℳ𝒩𝒪𝒫𝒬ℛ𝒮𝒯𝒰𝒱𝒲𝒳𝒴𝒵𝒶𝒷𝒸𝒹ℯ𝒻ℊ𝒽𝒾𝒿𝓀𝓁𝓂𝓃ℴ𝓅𝓆𝓇𝓈𝓉𝓊𝓋𝓌𝓍𝓎𝓏"),
+    # Bold Script
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+     "𝓐𝓑𝓒𝓓𝓔𝓕𝓖𝓗𝓘𝓙𝓚𝓛𝓜𝓝𝓞𝓟𝓠𝓡𝓢𝓣𝓤𝓥𝓦𝓧𝓨𝓩𝓪𝓫𝓬𝓭𝓮𝓯𝓰𝓱𝓲𝓳𝓴𝓵𝓶𝓷𝓸𝓹𝓺𝓻𝓼𝓽𝓾𝓿𝔀𝔁𝔂𝔃"),
+    # Fraktur / Gothic
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+     "𝔄𝔅ℭ𝔇𝔈𝔉𝔊ℌℑ𝔍𝔎𝔏𝔐𝔑𝔒𝔓𝔔ℜ𝔖𝔗𝔘𝔙𝔚𝔛𝔜ℨ𝔞𝔟𝔠𝔡𝔢𝔣𝔤𝔥𝔦𝔧𝔨𝔩𝔪𝔫𝔬𝔭𝔮𝔯𝔰𝔱𝔲𝔳𝔴𝔵𝔶𝔷"),
+    # Double-struck
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+     "𝔸𝔹ℂ𝔻𝔼𝔽𝔾ℍ𝕀𝕁𝕂𝕃𝕄ℕ𝕆ℙℚℝ𝕊𝕋𝕌𝕍𝕎𝕏𝕐ℤ𝕒𝕓𝕔𝕕𝕖𝕗𝕘𝕙𝕚𝕛𝕜𝕝𝕞𝕟𝕠𝕡𝕢𝕣𝕤𝕥𝕦𝕧𝕨𝕩𝕪𝕫𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡"),
+    # Monospace
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+     "𝙰𝙱𝙲𝙳𝙴𝙵𝙶𝙷𝙸𝙹𝙺𝙻𝙼𝙽𝙾𝙿𝚀𝚁𝚂𝚃𝚄𝚅𝚆𝚇𝚈𝚉𝚊𝚋𝚌𝚍𝚎𝚏𝚐𝚑𝚒𝚓𝚔𝚕𝚖𝚗𝚘𝚙𝚚𝚛𝚜𝚝𝚞𝚟𝚠𝚡𝚢𝚣𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿"),
+    # Small Caps / Circled
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+     "ⒶⒷⒸⒹⒺⒻⒼⒽⒾⒿⓀⓁⓂⓃⓄⓅⓆⓇⓈⓉⓊⓋⓌⓍⓎⓏⓐⓑⓒⓓⓔⓕⓖⓗⓘⓙⓚⓛⓜⓝⓞⓟⓠⓡⓢⓣⓤⓥⓦⓧⓨⓩ"),
+]
+
+_FONT_TABLES = [str.maketrans(src, dst) for src, dst in _FONT_ALPHABETS]
+
+_RU_TO_LAT_LOOKALIKE = str.maketrans(
+    "АВЕКМНОРСТУХавекмнорстух",
+    "ABEKMHOPCTYXabekmnopctyx"
+)
+
+
+def _stylize_font_frame(text: str, frame_idx: int) -> str:
+    table = _FONT_TABLES[frame_idx % len(_FONT_TABLES)]
+    mapped = text.translate(_RU_TO_LAT_LOOKALIKE).translate(table)
+    return mapped
+
+
 async def run_typing_animation(message: Message, mode: str, target_text: str):
     try:
         safe_target = escape_html(target_text)
@@ -1426,7 +1468,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
             await safe_edit_text(msg, f"💬 <b>{safe_target}</b>", parse_mode="HTML")
 
         elif mode == "hack":
-            cipher_chars = "01#$%&@*!?/\\=+<>~^"
+            cipher_chars = "01#$%&@*!?/\\\\=+<>~^"
             n = len(target_text)
             frames = 10
             for frame in range(1, frames + 1):
@@ -1444,7 +1486,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                 scrambled = escape_html("".join(built))
                 await safe_edit_text(
                     msg,
-                    f"🖥 <b>[DECRYPTING {pct}%]</b> <code>{bar}</code>\n"
+                    f"🖥 <b>[DECRYPTING {pct}%]</b> <code>{bar}</code>\\n"
                     f"<code>&gt; {scrambled}</code>",
                     parse_mode="HTML"
                 )
@@ -1452,7 +1494,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
 
             await safe_edit_text(
                 msg,
-                f"🔓 <b>[ACCESS GRANTED]</b>\n<b>{safe_target}</b>",
+                f"🔓 <b>[ACCESS GRANTED]</b>\\n<b>{safe_target}</b>",
                 parse_mode="HTML"
             )
 
@@ -1526,7 +1568,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                 prefix = "⚡ [ERR_0x9F]" if frame % 2 == 0 else "⚠️ [SIGNAL_LOST]"
                 await safe_edit_text(
                     msg,
-                    f"<code>{prefix}</code>\n<code>{line}</code>",
+                    f"<code>{prefix}</code>\\n<code>{line}</code>",
                     parse_mode="HTML"
                 )
                 await asyncio.sleep(0.40)
@@ -1548,47 +1590,98 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                 rain_top = "".join(random.choice(glyphs) for _ in range(min(18, max(8, n))))
                 await safe_edit_text(
                     msg,
-                    f"🟩 <code>{escape_html(rain_top)}</code>\n<b>{escape_html(''.join(out))}</b>",
+                    f"🟩 <code>{escape_html(rain_top)}</code>\\n<b>{escape_html(''.join(out))}</b>",
                     parse_mode="HTML"
                 )
                 await asyncio.sleep(0.34)
             await safe_edit_text(msg, f"🟩 <b>{safe_target}</b>", parse_mode="HTML")
 
-        elif mode == "type":
-            cur_line = ""
-            for ch in target_text:
-                cur_line += ch
-                await safe_edit_text(msg, f"🖋 <code>{escape_html(cur_line)}|</code>", parse_mode="HTML")
-                await asyncio.sleep(0.11 if ch != " " else 0.18)
-                if len(cur_line) > 220:
-                    break
-            await safe_edit_text(msg, f"🖋 <b>{safe_target}</b>", parse_mode="HTML")
-
-        elif mode == "shake":
-            shifts = ["  ", "    ", " ", "     ", "   ", ""]
-            for idx, pad in enumerate(shifts):
-                icon = "📳" if idx % 2 == 0 else "💥"
-                await safe_edit_text(msg, f"{icon}{pad}<b>{safe_target}</b>", parse_mode="HTML")
-                await asyncio.sleep(0.24)
-            await safe_edit_text(msg, f"💥 <b>{safe_target}</b>", parse_mode="HTML")
-
-        elif mode == "neon":
-            frames = [
-                ("🟦", "🔵", "🟦"),
-                ("🟪", "🟣", "🟪"),
-                ("🟥", "🔴", "🟥"),
-                ("🟩", "🟢", "🟩"),
-            ]
-            for f_idx in range(8):
-                b1, mid, b2 = frames[f_idx % len(frames)]
-                pulse = "✦" if f_idx % 2 == 0 else "✧"
+        elif mode == "snake":
+            n = len(target_text)
+            steps = min(n, 20)
+            chunk = max(1, (n + steps - 1) // steps)
+            track_len = 12
+            step_idx = 0
+            for cut in range(chunk, n + chunk, chunk):
+                step_idx += 1
+                shown = min(n, cut)
+                part = escape_html(target_text[:shown])
+                pos = min(track_len - 1, int((shown / max(1, n)) * (track_len - 1)))
+                body = "🟩" * pos + "🐍" + "·" * (track_len - 1 - pos)
+                apple = "🍎" if shown < n else "😋"
                 await safe_edit_text(
                     msg,
-                    f"{b1}{b2} {pulse} <b><u>{safe_target}</u></b> {pulse} {b2}{b1}",
+                    f"{body}{apple}\\n<b>{part}</b>",
                     parse_mode="HTML"
                 )
-                await asyncio.sleep(0.35)
-            await safe_edit_text(msg, f"✨ <b>{safe_target}</b> ✨", parse_mode="HTML")
+                await asyncio.sleep(0.32)
+            await safe_edit_text(msg, f"🐍 <b>{safe_target}</b>", parse_mode="HTML")
+
+        elif mode == "font":
+            font_labels = [
+                "𝐁𝐨𝐥𝐝", "𝐼𝑡𝑎𝑙𝑖𝑐", "𝑩𝒐𝒍𝒅 𝑰𝒕𝒂𝒍𝒊𝒄", "𝒮𝒸𝓇𝒾𝓅𝓉",
+                "𝓑𝓸𝓵𝓭 𝓢𝓬𝓻𝓲𝓹𝓽", "𝔊𝔬𝔱𝔥𝔦𝔠", "𝔻𝕠𝕦𝕓𝕝𝕖", "𝙼𝚘𝚗𝚘", "Ⓒⓘⓡⓒⓛⓔ"
+            ]
+            html_styles = [
+                lambda s: f"<b>{s}</b>",
+                lambda s: f"<i>{s}</i>",
+                lambda s: f"<b><i>{s}</i></b>",
+                lambda s: f"<u>{s}</u>",
+                lambda s: f"<code>{s}</code>",
+                lambda s: f"<b><u>{s}</u></b>",
+                lambda s: f"<i><u>{s}</u></i>",
+                lambda s: f"<code>{s}</code>",
+                lambda s: f"<b>{s}</b>",
+            ]
+            for idx in range(len(_FONT_TABLES)):
+                styled = escape_html(_stylize_font_frame(target_text, idx))
+                wrapped = html_styles[idx](styled)
+                await safe_edit_text(
+                    msg,
+                    f"🔤 <i>[{font_labels[idx]}]</i>\\n{wrapped}",
+                    parse_mode="HTML"
+                )
+                await asyncio.sleep(0.36)
+            await safe_edit_text(msg, f"✨ <b>{safe_target}</b>", parse_mode="HTML")
+
+        elif mode == "neon":
+            gems = ["💎", "🔮", "🌈", "⚡", "🔥", "💫", "✨", "🌟"]
+            bars = [
+                "🟥🟧🟨🟩🟦🟪",
+                "🟧🟨🟩🟦🟪🟥",
+                "🟨🟩🟦🟪🟥🟧",
+                "🟩🟦🟪🟥🟧🟨",
+                "🟦🟪🟥🟧🟨🟩",
+                "🟪🟥🟧🟨🟩🟦",
+                "💎✨🌈💫🔥⚡",
+                "⚡🔥💫🌈✨💎",
+            ]
+            n = len(target_text)
+            for f_idx in range(10):
+                bar = bars[f_idx % len(bars)]
+                g1 = gems[f_idx % len(gems)]
+                g2 = gems[(f_idx + 3) % len(gems)]
+                # Переливающаяся волна регистра + подсветка символов
+                wave_chars = []
+                for idx, ch in enumerate(target_text):
+                    if ch.isalpha():
+                        wave_chars.append(ch.upper() if (idx + f_idx) % 2 == 0 else ch.lower())
+                    else:
+                        wave_chars.append(ch)
+                shimmer = escape_html("".join(wave_chars))
+                if f_idx % 3 == 0:
+                    body = f"<b><u>{shimmer}</u></b>"
+                elif f_idx % 3 == 1:
+                    body = f"<b><i>{shimmer}</i></b>"
+                else:
+                    body = f"<code>{shimmer}</code>"
+                await safe_edit_text(
+                    msg,
+                    f"{bar}\\n{g1} {body} {g2}\\n{bar[::-1]}",
+                    parse_mode="HTML"
+                )
+                await asyncio.sleep(0.34)
+            await safe_edit_text(msg, f"🌈 <b>{safe_target}</b> 🌈", parse_mode="HTML")
 
     except Exception as e:
         logging.warning(f"Ошибка анимации {mode}: {e}")
@@ -1607,7 +1700,6 @@ def transform_troll_once(s: str, style: str) -> str:
                 out.append(w)
                 continue
             cur = w
-            # Случайный шанс растянуть гласную или удвоить согласную (без привязки к точкам в слове)
             roll = random.random()
             if roll < 0.32:
                 cur = _VOWELS_RE.sub(lambda m: m.group(1) * random.randint(2, 3), cur, count=1)
@@ -1632,7 +1724,6 @@ def transform_troll_once(s: str, style: str) -> str:
         return res[:4000]
 
     if style == "boomer":
-        # Дед-ворчун: вечно недоволен, ворчит, бурчит и раздражается с разными шансами на реплику и слова
         grumble_starts = [
             "Ну вот опять,",
             "Опять двадцать пять:",
@@ -1805,7 +1896,7 @@ async def on_business_connection(connection: BusinessConnection):
         )
         await bot.send_message(
             chat_id=owner_id,
-            text=f"✅ Бизнес-аккаунт подключён!\n{sub_note}\n\nВыбери действие в меню:",
+            text=f"✅ Бизнес-аккаунт подключён!\\n{sub_note}\\n\\nВыбери действие в меню:",
             reply_markup=await build_main_menu_keyboard(),
             parse_mode="HTML"
         )
@@ -1894,7 +1985,6 @@ async def handle_business_message(message: Message, bot: Bot):
             (conn_id, chat_id, message.message_id, now_ts + ttl)
         )
 
-    # Сначала проверяем игры и команды владельца, чтобы .troll не перехватывал ходы в играх или команды
     if await handle_game_text(message, owner_id):
         return
 
@@ -1904,7 +1994,7 @@ async def handle_business_message(message: Message, bot: Bot):
             try:
                 await bot.send_message(
                     chat_id=owner_id,
-                    text="📋 <b>Категории команд</b>\n\nВыбери нужный раздел:",
+                    text="📋 <b>Категории команд</b>\\n\\nВыбери нужный раздел:",
                     reply_markup=build_categories_keyboard(),
                     parse_mode="HTML"
                 )
@@ -1912,13 +2002,29 @@ async def handle_business_message(message: Message, bot: Bot):
                 pass
             return
 
-        elif text_lower.startswith(".ai "):
-            question = text[4:].strip()
+        elif text_lower.startswith(".ai"):
+            question = text[3:].strip()
             if not question:
                 await send_business_reply(message, "❌ Напиши вопрос после команды: <code>.ai сколько цифр в числе пи?</code>", parse_mode="HTML")
                 return
-            wait_msg = await send_business_reply(message, "⚡ <i>Отвечаю...</i>", parse_mode="HTML")
-            answer = await ask_ai_direct(question)
+
+            wait_msg = await send_business_reply(message, "🧠 <i>Думаю над ответом •</i>", parse_mode="HTML")
+            ai_task = asyncio.create_task(ask_ai_direct(question))
+            think_frames = [
+                "🧠 <i>Думаю над ответом •</i>",
+                "✨ <i>Формулирую мысль ••</i>",
+                "⚡ <i>Почти готово •••</i>",
+                "🔍 <i>Проверяю детали ••</i>",
+            ]
+            f_idx = 0
+            while not ai_task.done():
+                await asyncio.sleep(0.75)
+                if ai_task.done():
+                    break
+                f_idx += 1
+                await safe_edit_text(wait_msg, think_frames[f_idx % len(think_frames)], parse_mode="HTML")
+
+            answer = await ai_task
             if answer:
                 await safe_edit_text(
                     wait_msg,
@@ -1928,7 +2034,7 @@ async def handle_business_message(message: Message, bot: Bot):
             else:
                 await safe_edit_text(
                     wait_msg,
-                    "⚠️ ИИ не успел ответить. Проверь ключ Groq в <code>AI_API_KEY</code>.",
+                    "⏳ Произошла попытка, повторите позже.",
                     parse_mode="HTML"
                 )
             return
@@ -1946,7 +2052,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 st = "включён 🟢" if cfg["ai_autoreply"] else "выключен 🔴"
                 await send_business_reply(
                     message,
-                    f"🤖 Статус ИИ-автоответчика: <b>{st}</b>\n"
+                    f"🤖 Статус ИИ-автоответчика: <b>{st}</b>\\n"
                     f"Управление: <code>.autoreply on</code> или <code>.autoreply off</code>",
                     parse_mode="HTML"
                 )
@@ -1959,8 +2065,8 @@ async def handle_business_message(message: Message, bot: Bot):
                 cur_p = cfg["custom_prompt"] or PERSONAS[cfg["ai_persona"]]["prompt"]
                 await send_business_reply(
                     message,
-                    f"📝 <b>Текущий промпт автоответчика:</b>\n<code>{escape_html(cur_p)}</code>\n\n"
-                    f"Изменить: <code>.prompt Отвечай коротко...</code>\n"
+                    f"📝 <b>Текущий промпт автоответчика:</b>\\n<code>{escape_html(cur_p)}</code>\\n\\n"
+                    f"Изменить: <code>.prompt Отвечай коротко...</code>\\n"
                     f"Сбросить: <code>.prompt reset</code>",
                     parse_mode="HTML"
                 )
@@ -1971,7 +2077,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 await update_user_setting(owner_id, "custom_prompt", arg)
                 await send_business_reply(
                     message,
-                    f"✅ Новый промпт автоответчика сохранён:\n<code>{escape_html(arg)}</code>",
+                    f"✅ Новый промпт автоответчика сохранён:\\n<code>{escape_html(arg)}</code>",
                     parse_mode="HTML"
                 )
             return
@@ -1981,7 +2087,7 @@ async def handle_business_message(message: Message, bot: Bot):
             reason = parts[1].strip() if len(parts) > 1 else ""
             await set_afk_status(owner_id, True, reason, now_ts)
             afk_notified_chats.clear()
-            reason_line = f"\nПричина: <i>{escape_html(reason)}</i>" if reason else ""
+            reason_line = f"\\nПричина: <i>{escape_html(reason)}</i>" if reason else ""
             await send_business_reply(message, f"💤 Режим <b>AFK включён</b>.{reason_line}", parse_mode="HTML")
             return
 
@@ -2011,7 +2117,7 @@ async def handle_business_message(message: Message, bot: Bot):
             if content_note is None:
                 await send_business_reply(message, f"⚠️ Заметка <code>{escape_html(n_name)}</code> не найдена.", parse_mode="HTML")
             else:
-                await send_business_reply(message, f"📌 <b>{escape_html(n_name)}</b>:\n{escape_html(content_note)}", parse_mode="HTML")
+                await send_business_reply(message, f"📌 <b>{escape_html(n_name)}</b>:\\n{escape_html(content_note)}", parse_mode="HTML")
             return
 
         elif text_lower == ".notes":
@@ -2019,8 +2125,8 @@ async def handle_business_message(message: Message, bot: Bot):
             if not names:
                 await send_business_reply(message, "📭 В этом чате пока нет заметок.")
             else:
-                listed = "\n".join(f"• <code>{escape_html(n)}</code>" for n in names)
-                await send_business_reply(message, f"🗂 <b>Заметки чата:</b>\n{listed}", parse_mode="HTML")
+                listed = "\\n".join(f"• <code>{escape_html(n)}</code>" for n in names)
+                await send_business_reply(message, f"🗂 <b>Заметки чата:</b>\\n{listed}", parse_mode="HTML")
             return
 
         elif text_lower.startswith(".delnote "):
@@ -2051,9 +2157,9 @@ async def handle_business_message(message: Message, bot: Bot):
             else:
                 lines = [f"🔎 <b>Найдено ({len(rows)}):</b>"]
                 for r_user, r_txt in rows:
-                    snippet = escape_html((r_txt or "").replace("\n", " ")[:90])
+                    snippet = escape_html((r_txt or "").replace("\\n", " ")[:90])
                     lines.append(f"• <b>{escape_html(r_user or 'Юзер')}</b>: <code>{snippet}</code>")
-                await send_business_reply(message, "\n".join(lines), parse_mode="HTML")
+                await send_business_reply(message, "\\n".join(lines), parse_mode="HTML")
             return
 
         elif text_lower == ".stats":
@@ -2072,13 +2178,13 @@ async def handle_business_message(message: Message, bot: Bot):
             ai_st = "вкл" if cfg["ai_autoreply"] else "выкл"
             await send_business_reply(
                 message,
-                f"📊 <b>Статистика чата</b>\n"
-                f"├ Сообщений в кэше: <b>{cached_cnt_row[0] if cached_cnt_row else 0}</b>\n"
-                f"├ В очереди на автоудаление: <b>{sched_cnt_row[0] if sched_cnt_row else 0}</b>\n"
-                f"├ Таймер автоудаления: <b>{format_duration(cur_ttl)}</b>\n"
-                f"├ Заметок в чате: <b>{notes_cnt}</b>\n"
-                f"├ Мут чата: <b>{muted_st}</b>\n"
-                f"├ ИИ-автоответчик: <b>{ai_st}</b>\n"
+                f"📊 <b>Статистика чата</b>\\n"
+                f"├ Сообщений в кэше: <b>{cached_cnt_row[0] if cached_cnt_row else 0}</b>\\n"
+                f"├ В очереди на автоудаление: <b>{sched_cnt_row[0] if sched_cnt_row else 0}</b>\\n"
+                f"├ Таймер автоудаления: <b>{format_duration(cur_ttl)}</b>\\n"
+                f"├ Заметок в чате: <b>{notes_cnt}</b>\\n"
+                f"├ Мут чата: <b>{muted_st}</b>\\n"
+                f"├ ИИ-автоответчик: <b>{ai_st}</b>\\n"
                 f"└ AFK: <b>{'вкл' if afk_st['is_afk'] else 'выкл'}</b>",
                 parse_mode="HTML"
             )
@@ -2107,7 +2213,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 cur_ttl = await get_chat_ttl(chat_id)
                 await send_business_reply(
                     message,
-                    f"⏳ Текущий таймер автоудаления входящих: <b>{format_duration(cur_ttl)}</b>\n"
+                    f"⏳ Текущий таймер автоудаления входящих: <b>{format_duration(cur_ttl)}</b>\\n"
                     f"Пример: <code>.autodel 1h</code>, <code>.autodel 1d</code>, <code>.autodel off</code>",
                     parse_mode="HTML"
                 )
@@ -2158,7 +2264,7 @@ async def handle_business_message(message: Message, bot: Bot):
         elif text_lower == ".calc":
             await safe_delete_business_msg(bot, conn_id, message.message_id)
             calc_state[chat_id] = {"expr": "", "owner_id": owner_id}
-            calc_msg = await message.answer("🧮 <b>Калькулятор</b>\n<code>0</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
+            calc_msg = await message.answer("🧮 <b>Калькулятор</b>\\n<code>0</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
             mark_bot_touched(calc_msg.business_connection_id, calc_msg.message_id)
             return
 
@@ -2293,8 +2399,8 @@ async def handle_business_message(message: Message, bot: Bot):
             (".love ", "love"),
             (".glitch ", "glitch"),
             (".matrix ", "matrix"),
-            (".type ", "type"),
-            (".shake ", "shake"),
+            (".snake ", "snake"),
+            (".font ", "font"),
             (".neon ", "neon"),
         ]
         for cmd_prefix, mode in anim_prefixes:
@@ -2305,7 +2411,6 @@ async def handle_business_message(message: Message, bot: Bot):
                     asyncio.create_task(run_typing_animation(message, mode, anim_text))
                 return
 
-        # Обработка troll_mode для обычных (не командных) сообщений владельца
         if chat_id in troll_mode:
             if now_ts > troll_mode[chat_id]["expires"]:
                 del troll_mode[chat_id]
@@ -2322,7 +2427,7 @@ async def handle_business_message(message: Message, bot: Bot):
     if user_id != owner_id and afk_st["is_afk"] and chat_id not in afk_notified_chats:
         afk_notified_chats[chat_id] = True
         away_sec = max(0, int(now_ts - afk_st["since_ts"])) if afk_st["since_ts"] else 0
-        reason_part = f"\nПричина: <i>{escape_html(afk_st['reason'])}</i>" if afk_st["reason"] else ""
+        reason_part = f"\\nПричина: <i>{escape_html(afk_st['reason'])}</i>" if afk_st["reason"] else ""
         await send_business_reply(
             message,
             f"💤 Владелец сейчас в AFK (уже {format_duration(away_sec)}).{reason_part}",
@@ -2365,7 +2470,7 @@ async def handle_calc_callbacks(callback: CallbackQuery):
             expr = safe_eval_calc(expr)
             if expr == "Ошибка":
                 state["expr"] = ""
-                await callback.message.edit_text("🧮 <b>Калькулятор</b>\n<code>Ошибка вычисления</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
+                await callback.message.edit_text("🧮 <b>Калькулятор</b>\\n<code>Ошибка вычисления</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
                 await callback.answer()
                 return
         else:
@@ -2374,7 +2479,7 @@ async def handle_calc_callbacks(callback: CallbackQuery):
 
         state["expr"] = expr
         display = expr if expr else "0"
-        await callback.message.edit_text(f"🧮 <b>Калькулятор</b>\n<code>{display}</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
+        await callback.message.edit_text(f"🧮 <b>Калькулятор</b>\\n<code>{display}</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
         await callback.answer()
     except Exception as e:
         logging.error(f"Ошибка в калькуляторе: {e}")
@@ -2411,10 +2516,10 @@ async def handle_edited_business_message(message: Message, bot: Bot):
             await bot.send_message(
                 chat_id=owner_id,
                 text=(
-                    f"✏️ <b>Сообщение изменено</b>\n"
-                    f"💬 Чат: {escape_html(chat_title)}\n"
-                    f"👤 Кто: {escape_html(who)}\n"
-                    f"📝 Было: <code>{escape_html(old_text[:400])}</code>\n"
+                    f"✏️ <b>Сообщение изменено</b>\\n"
+                    f"💬 Чат: {escape_html(chat_title)}\\n"
+                    f"👤 Кто: {escape_html(who)}\\n"
+                    f"📝 Было: <code>{escape_html(old_text[:400])}</code>\\n"
                     f"🆕 Стало: <code>{escape_html(new_text[:400])}</code>"
                 ),
                 parse_mode="HTML"
@@ -2477,9 +2582,9 @@ async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: 
             await bot.send_message(
                 chat_id=owner_id,
                 text=(
-                    f"🗑 <b>Сообщение удалено</b>\n"
-                    f"💬 Чат: {escape_html(c_title)}\n"
-                    f"👤 Кто: {escape_html(who)}\n"
+                    f"🗑 <b>Сообщение удалено</b>\\n"
+                    f"💬 Чат: {escape_html(c_title)}\\n"
+                    f"👤 Кто: {escape_html(who)}\\n"
                     f"📝 Текст: <code>{escape_html(text_info)}</code>"
                 ),
                 parse_mode="HTML"
