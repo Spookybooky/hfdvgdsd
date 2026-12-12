@@ -18,6 +18,7 @@ games_router = Router()
 
 # Хранилища активных игровых сессий в памяти
 ttt_games = {}          # .x — Крестики-нолики 3x3
+checkers_games = {}     # .sh / .checkers — Шашки 8x8
 bs_games = {}           # .s — Морской бой 5x5 (4 корабля): расстановка в ЛС -> бой в чате
 bs_user_map = {}        # user_id -> game_id (поиск активного морского боя игрока из ЛС)
 word_games = {}         # .w — Игра в слова (с проверкой существования слова через ИИ / llmf)
@@ -251,6 +252,202 @@ async def cb_ttt(callback: CallbackQuery):
 
 
 # =====================================================================
+# 1B. ШАШКИ 8x8 (.sh / .checkers) НА ИНЛАЙН-КНОПКАХ
+# =====================================================================
+CHECKERS_ICONS = {
+    "w": "⚪️",
+    "W": "👑",
+    "b": "⚫️",
+    "B": "🎩",
+}
+
+
+def _new_checkers_board() -> list[list[str]]:
+    board = [[" " for _ in range(8)] for _ in range(8)]
+    for r in range(8):
+        for c in range(8):
+            if (r + c) % 2 == 1:
+                if r < 3:
+                    board[r][c] = "b"
+                elif r > 4:
+                    board[r][c] = "w"
+    return board
+
+
+def _get_checkers_piece_moves(board: list[list[str]], r: int, c: int) -> tuple[list[tuple], list[tuple]]:
+    piece = board[r][c]
+    if piece == " ":
+        return [], []
+    is_white = piece.lower() == "w"
+    is_king = piece.isupper()
+    enemies = ("b", "B") if is_white else ("w", "W")
+    simple_moves = []
+    captures = []
+
+    dirs = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    for dr, dc in dirs:
+        if not is_king:
+            forward_dr = -1 if is_white else 1
+            nr, nc = r + dr, c + dc
+            if dr == forward_dr and 0 <= nr < 8 and 0 <= nc < 8 and board[nr][nc] == " ":
+                simple_moves.append((nr, nc, None))
+            jr, jc = r + 2 * dr, c + 2 * dc
+            if 0 <= jr < 8 and 0 <= jc < 8 and board[nr][nc] in enemies and board[jr][jc] == " ":
+                captures.append((jr, jc, (nr, nc)))
+        else:
+            step = 1
+            enemy_pos = None
+            while True:
+                nr, nc = r + dr * step, c + dc * step
+                if not (0 <= nr < 8 and 0 <= nc < 8):
+                    break
+                cell = board[nr][nc]
+                if cell == " ":
+                    if enemy_pos is None:
+                        simple_moves.append((nr, nc, None))
+                    else:
+                        captures.append((nr, nc, enemy_pos))
+                elif cell in enemies and enemy_pos is None:
+                    enemy_pos = (nr, nc)
+                else:
+                    break
+                step += 1
+    return simple_moves, captures
+
+
+def _all_checkers_moves(board: list[list[str]], side: str) -> dict[tuple[int, int], list[tuple]]:
+    all_simple = {}
+    all_captures = {}
+    for r in range(8):
+        for c in range(8):
+            p = board[r][c]
+            if p != " " and p.lower() == side:
+                simp, caps = _get_checkers_piece_moves(board, r, c)
+                if simp:
+                    all_simple[(r, c)] = simp
+                if caps:
+                    all_captures[(r, c)] = caps
+    return all_captures if all_captures else all_simple
+
+
+def _checkers_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    game = checkers_games[chat_id]
+    board = game["board"]
+    sel = game.get("selected")
+    valid_map = _all_checkers_moves(board, game["turn"])
+    highlights = {(m[0], m[1]) for m in valid_map.get(sel, [])} if sel else set()
+
+    rows = []
+    for r in range(8):
+        row_btns = []
+        for c in range(8):
+            cell = board[r][c]
+            if (r, c) in highlights:
+                label = "🟩"
+            elif sel == (r, c):
+                label = "🟨"
+            elif cell != " ":
+                label = CHECKERS_ICONS[cell]
+            else:
+                label = "▪️" if (r + c) % 2 == 1 else "▫️"
+            row_btns.append(InlineKeyboardButton(text=label, callback_data=f"chk_{chat_id}_{r}_{c}"))
+        rows.append(row_btns)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@games_router.callback_query(F.data.startswith("chk_"))
+async def cb_checkers(callback: CallbackQuery):
+    parts = callback.data.split("_")
+    if len(parts) != 4:
+        await callback.answer()
+        return
+    chat_id, r, c = int(parts[1]), int(parts[2]), int(parts[3])
+    game = checkers_games.get(chat_id)
+    if not game:
+        await callback.answer("Партия в шашки уже завершена.", show_alert=True)
+        return
+
+    uid = callback.from_user.id
+    uname = callback.from_user.full_name
+
+    if game["turn"] == "b" and game["b_id"] is None and uid != game["w_id"]:
+        game["b_id"] = uid
+        game["b_name"] = uname
+
+    expected_id = game["w_id"] if game["turn"] == "w" else game["b_id"]
+    if expected_id and uid != expected_id:
+        await callback.answer("Сейчас ход соперника!", show_alert=True)
+        return
+
+    board = game["board"]
+    turn = game["turn"]
+    valid_map = _all_checkers_moves(board, turn)
+    sel = game.get("selected")
+
+    if board[r][c] != " " and board[r][c].lower() == turn and not game.get("must_continue"):
+        if (r, c) not in valid_map:
+            await callback.answer("Этой шашкой сейчас нельзя ходить (проверь обязательное взятие)!", show_alert=True)
+            return
+        game["selected"] = (r, c)
+        await callback.message.edit_reply_markup(reply_markup=_checkers_keyboard(chat_id))
+        await callback.answer()
+        return
+
+    if sel and sel in valid_map:
+        chosen = next((m for m in valid_map[sel] if m[0] == r and m[1] == c), None)
+        if chosen:
+            sr, sc = sel
+            piece = board[sr][sc]
+            board[sr][sc] = " "
+            if piece == "w" and r == 0:
+                piece = "W"
+            elif piece == "b" and r == 7:
+                piece = "B"
+            board[r][c] = piece
+
+            captured = chosen[2]
+            if captured:
+                board[captured[0]][captured[1]] = " "
+                _, more_caps = _get_checkers_piece_moves(board, r, c)
+                if more_caps:
+                    game["selected"] = (r, c)
+                    game["must_continue"] = True
+                    await callback.message.edit_text(
+                        f"♟ <b>Шашки 8×8</b>\n\n🔥 <b>{uname}</b> рубит и бьёт дальше!",
+                        reply_markup=_checkers_keyboard(chat_id),
+                        parse_mode="HTML"
+                    )
+                    await callback.answer()
+                    return
+
+            game["selected"] = None
+            game["must_continue"] = False
+            next_turn = "b" if turn == "w" else "w"
+            game["turn"] = next_turn
+
+            if not _all_checkers_moves(board, next_turn):
+                winner = game["w_name"] if turn == "w" else (game["b_name"] or uname)
+                del checkers_games[chat_id]
+                await callback.message.edit_text(
+                    f"🏆 <b>Шашки завершены!</b>\n\nПобедил(а): <b>{winner}</b>!",
+                    parse_mode="HTML"
+                )
+                await callback.answer("Победа!")
+                return
+
+            next_label = f"⚪️ {game['w_name']}" if next_turn == "w" else f"⚫️ {game['b_name'] or 'Игрок 2 (нажми на чёрную шашку)'}"
+            await callback.message.edit_text(
+                f"♟ <b>Шашки 8×8</b>\n\nХод: <b>{next_label}</b>",
+                reply_markup=_checkers_keyboard(chat_id),
+                parse_mode="HTML"
+            )
+            await callback.answer()
+            return
+
+    await callback.answer("Выбери свою шашку, затем подсвеченную зелёную клетку 🟩.")
+
+
+# =====================================================================
 # 2. МОРСКОЙ БОЙ 5x5 (.s) — РАССТАНОВКА В ЛС БОТА -> БОЙ ОБРАТНО В ЧАТЕ
 # =====================================================================
 BS_SIZE = 5
@@ -274,10 +471,6 @@ def _bs_setup_kb(game_id: str, ships: set[int]) -> InlineKeyboardMarkup:
 
 
 def _bs_chat_battle_kb(game_id: str, game: dict) -> InlineKeyboardMarkup:
-    """
-    Поле в общем чате показывает флот ЗАЩИЩАЮЩЕГОСЯ игрока (того, в кого сейчас стреляют).
-    Корабли скрыты до попадания: видны только промахи (•) и попадания (💥).
-    """
     shooter = game["turn"]
     target = "p2" if shooter == "p1" else "p1"
     target_ships = game[target]["ships"]
@@ -395,7 +588,6 @@ async def _start_bs_battle_in_chat(bot, game_id: str):
     game["phase"] = "battle"
     game["turn"] = "p1"
 
-    # Уведомляем в ЛС, что можно возвращаться в чат
     for pkey in ("p1", "p2"):
         if game[pkey].get("dm_msg_id"):
             await _safe_edit(
@@ -411,7 +603,6 @@ async def _start_bs_battle_in_chat(bot, game_id: str):
                 None
             )
 
-    # Возвращаем игру в исходный чат (обновляем сообщение лобби полем для стрельбы)
     await _safe_edit(
         bot,
         game["conn_id"],
@@ -424,7 +615,6 @@ async def _start_bs_battle_in_chat(bot, game_id: str):
 
 @games_router.message(CommandStart(deep_link=True))
 async def cmd_bs_dm_deeplink(message: Message):
-    """Перехватывает переход по кнопке /start bs_<game_id> в ЛС с ботом."""
     parts = (message.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
     if payload.startswith("bs_"):
@@ -432,7 +622,6 @@ async def cmd_bs_dm_deeplink(message: Message):
 
 
 async def handle_bs_dm_start(message: Message, payload: str) -> bool:
-    """Вызывается при /start bs_<game_id> в ЛС у бота."""
     if not payload.startswith("bs_"):
         return False
     game_id = payload[3:].strip()
@@ -630,7 +819,6 @@ async def cb_bs_shot(callback: CallbackQuery):
     game[target]["hits"].add(idx)
     is_hit = idx in game[target]["ships"]
 
-    # Проверка полной победы
     if game[target]["ships"].issubset(game[target]["hits"]):
         winner_name = game[shooter]["name"]
         loser_name = game[target]["name"]
@@ -957,7 +1145,6 @@ async def cb_basket(callback: CallbackQuery):
     if chat_id not in basket_games:
         return
 
-    # В Telegram для 🏀 значения 4 и 5 означают точное попадание в кольцо
     scored = val in (4, 5)
     if scored:
         game[f"{active_key}_score"] += 1
@@ -1015,14 +1202,13 @@ async def cb_basket(callback: CallbackQuery):
 # 6. БОУЛИНГ / КЕГЛИ (.bw / .bowl) — ЭМОДЗИ 🎳, СТРАЙК = +5 БАЛЛОВ
 # =====================================================================
 BOWL_ROUNDS = 3
-# Соответствие значения Telegram 🎳 (1..6) количеству сбитых кеглей
 _BOWL_PINS_MAP = {
-    1: 0,  # желоб (мимо)
-    2: 1,  # 1 кегля
-    3: 3,  # 3 кегли
-    4: 4,  # 4 кегли
-    5: 5,  # 5 кеглей
-    6: 6,  # СТРАЙК (все 6 кеглей)
+    1: 0,
+    2: 1,
+    3: 3,
+    4: 4,
+    5: 5,
+    6: 6,
 }
 
 
@@ -1232,12 +1418,60 @@ async def cb_coin(callback: CallbackQuery):
 
 
 # =====================================================================
-# 9. ПРОВЕРКА СЛОВ В ИГРЕ .w ЧЕРЕЗ ИИ / llmf (СЛОВАРНЫЙ КОНТРОЛЬ)
+# 9. ПРОВЕРКА СЛОВ В ИГРЕ .w ЧЕРЕЗ ИИ / llmf + ТАЙМЕР 10 СЕК
 # =====================================================================
 _RU_WORD_RE = re.compile(r"^[а-яё]+(?:-[а-яё]+)?$")
 _EN_WORD_RE = re.compile(r"^[a-z]+(?:-[a-z]+)?$")
 _RU_VOWELS = set("аеёиоуыэюя")
 _EN_VOWELS = set("aeiouy")
+
+WORD_TURN_TIMEOUT = 10
+
+
+def _cancel_word_timer(game: dict):
+    task = game.get("timer_task")
+    if task and not task.done():
+        task.cancel()
+    game["timer_task"] = None
+
+
+async def _word_turn_timer_worker(bot, conn_id: str | None, chat_id: int, round_token: int):
+    try:
+        await asyncio.sleep(WORD_TURN_TIMEOUT)
+    except asyncio.CancelledError:
+        return
+
+    w_game = word_games.get(chat_id)
+    if not w_game or w_game.get("round_token") != round_token:
+        return
+
+    loser_name = w_game.get("next_user_name") or "Соперник"
+    winner_name = w_game.get("last_user_name") or "Игрок"
+    total_words = len(w_game["used"])
+    del word_games[chat_id]
+
+    text_out = (
+        f"⏰ <b>Время вышло ({WORD_TURN_TIMEOUT} сек)!</b>\n\n"
+        f"❌ <b>{loser_name}</b> не успел(а) назвать слово.\n"
+        f"🏆 Победил(а): <b>{winner_name}</b>!\n"
+        f"📊 Всего названо слов: <b>{total_words}</b>."
+    )
+    try:
+        if conn_id:
+            await bot.send_message(business_connection_id=conn_id, chat_id=chat_id, text=text_out, parse_mode="HTML")
+        else:
+            await bot.send_message(chat_id=chat_id, text=text_out, parse_mode="HTML")
+    except Exception:
+        pass
+
+
+def _start_word_timer(bot, conn_id: str | None, chat_id: int, w_game: dict):
+    _cancel_word_timer(w_game)
+    token = w_game.get("round_token", 0) + 1
+    w_game["round_token"] = token
+    w_game["timer_task"] = asyncio.create_task(
+        _word_turn_timer_worker(bot, conn_id, chat_id, token)
+    )
 
 
 def _call_llmf_word_check_sync(prompt: str) -> str | None:
@@ -1285,10 +1519,6 @@ def _call_llmf_word_check_sync(prompt: str) -> str | None:
 
 
 async def _check_word_exists_ai(word: str, lang: str) -> bool:
-    """
-    Проверяет через ИИ (Groq/OpenAI-совместимый API или llmf), что слово реально существует
-    в русском/английском языке и не является абракадаброй вроде «ато» или «арарпв».
-    """
     cache_key = (lang, word)
     if cache_key in word_valid_cache:
         return word_valid_cache[cache_key]
@@ -1318,7 +1548,7 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
         ).strip().rstrip("/")
         model = os.getenv(
             "AI_MODEL",
-            "llama-3.1-8b-instant" if is_groq else "google/gemini-2.0-flash-lite-preview-02-05:free"
+            "openai/gpt-oss-20b" if is_groq else "google/gemini-2.0-flash-lite-preview-02-05:free"
         ).strip()
 
         url = f"{base_url}/chat/completions"
@@ -1359,7 +1589,6 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
         word_valid_cache[cache_key] = is_valid
         return is_valid
 
-    # Если оба ИИ недоступны — базовый анти-мусор фильтр (повторы букв, отсутствие гласных/согласных)
     if re.search(r"(.)\1\1", word):
         return False
     return True
@@ -1397,7 +1626,7 @@ def _validate_word_entry(raw_text: str, lang: str | None) -> tuple[bool, str, st
 
 
 # =====================================================================
-# 10. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .s, .w, .duel, .b, .bb, .bw, .rps, .or)
+# 10. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .sh, .s, .w, .duel, .b, .bb, .bw, .rps, .or)
 # =====================================================================
 async def handle_game_text(message: Message, owner_id: int) -> bool:
     chat_id = message.chat.id
@@ -1421,6 +1650,28 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             await message.answer(
                 f"❌⭕ <b>Крестики-нолики</b>\n\nПервым ходит: <b>❌ {user_name}</b>",
                 reply_markup=_ttt_keyboard(chat_id),
+                parse_mode="HTML"
+            )
+            return True
+
+        if text_lower in (".sh", ".checkers"):
+            await _safe_delete_msg(message)
+            checkers_games[chat_id] = {
+                "board": _new_checkers_board(),
+                "w_id": user_id,
+                "w_name": user_name,
+                "b_id": None,
+                "b_name": None,
+                "turn": "w",
+                "selected": None,
+                "must_continue": False,
+            }
+            await message.answer(
+                f"♟ <b>Шашки 8×8</b>\n\n"
+                f"⚪️ Белые: <b>{user_name}</b>\n"
+                f"⚫️ Чёрные: <i>вступит при первом ходе</i>\n\n"
+                f"Нажми на белую шашку, чтобы подсветить доступные ходы:",
+                reply_markup=_checkers_keyboard(chat_id),
                 parse_mode="HTML"
             )
             return True
@@ -1464,18 +1715,24 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
 
         if text_lower == ".w":
             await _safe_delete_msg(message)
+            if chat_id in word_games:
+                _cancel_word_timer(word_games[chat_id])
             word_games[chat_id] = {
                 "used": set(),
                 "last_char": None,
                 "last_user_id": None,
+                "last_user_name": None,
+                "next_user_name": None,
                 "last_word": None,
-                "lang": None
+                "lang": None,
+                "round_token": 0,
+                "timer_task": None,
             }
             await message.answer(
-                "🔤 <b>Игра в слова запущена!</b>\n\n"
-                "Напишите первое слово в чат (от 3 букв, только реально существующие слова — проверяются через ИИ). "
-                "Язык первого слова фиксируется на всю партию.\n"
-                "Остановить игру: <code>.w stop</code>",
+                f"🔤 <b>Игра в слова запущена!</b>\n\n"
+                f"Напишите первое слово в чат (от 3 букв, только реально существующие слова — проверяются через ИИ). "
+                f"После каждого хода у соперника будет <b>{WORD_TURN_TIMEOUT} сек</b> на ответ!\n"
+                f"Остановить игру: <code>.w stop</code>",
                 parse_mode="HTML"
             )
             return True
@@ -1483,6 +1740,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
         if text_lower == ".w stop":
             await _safe_delete_msg(message)
             if chat_id in word_games:
+                _cancel_word_timer(word_games[chat_id])
                 total = len(word_games[chat_id]["used"])
                 del word_games[chat_id]
                 await message.answer(f"🛑 Игра в слова остановлена. Всего названо слов: <b>{total}</b>.", parse_mode="HTML")
@@ -1647,7 +1905,6 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             )
             return True
 
-        # Проверка существования слова через ИИ / llmf
         exists_in_dict = await _check_word_exists_ai(clean_word, detected_lang)
         if not exists_in_dict:
             await message.answer(
@@ -1665,11 +1922,15 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
         w_game["used"].add(clean_word)
         w_game["last_char"] = next_char
         w_game["last_user_id"] = user_id
+        w_game["last_user_name"] = user_name
+        w_game["next_user_name"] = "Соперник"
         w_game["last_word"] = clean_word
+        _start_word_timer(message.bot, message.business_connection_id, chat_id, w_game)
 
         await message.answer(
             f"✅ <b>{clean_word.capitalize()}</b> (#{len(w_game['used'])})\n"
-            f"Следующему игроку на букву: <b>«{next_char.upper()}»</b>",
+            f"Следующему игроку на букву: <b>«{next_char.upper()}»</b>\n"
+            f"⏱ На ответ даётся <b>{WORD_TURN_TIMEOUT} сек</b>!",
             parse_mode="HTML"
         )
         return True
