@@ -39,19 +39,21 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не задан!")
 
-AI_API_KEY = (
-    os.getenv("AI_API_KEY")
-    or os.getenv("GROQ_API_KEY")
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+_raw_ai_key = (
+    GROQ_API_KEY
+    or os.getenv("AI_API_KEY")
     or os.getenv("OPENROUTER_API_KEY")
     or os.getenv("OPENAI_API_KEY")
     or ""
 ).strip()
+AI_API_KEY = _raw_ai_key
 
-_is_groq = AI_API_KEY.startswith("gsk_")
-AI_BASE_URL = os.getenv(
-    "AI_BASE_URL",
+_env_base_url = (os.getenv("AI_BASE_URL") or "").strip()
+_is_groq = bool(GROQ_API_KEY) or AI_API_KEY.startswith("gsk_") or ("groq.com" in _env_base_url.lower())
+AI_BASE_URL = _env_base_url or (
     "https://api.groq.com/openai/v1" if _is_groq else "https://openrouter.ai/api/v1"
-).strip()
+)
 
 if _is_groq:
     _env_model = os.getenv("AI_MODEL", "").strip()
@@ -60,7 +62,7 @@ if _is_groq:
             _env_model,
             "llama-3.3-70b-versatile",
             "llama-3.1-8b-instant",
-            "openai/gpt-oss-20b",
+            "qwen/qwen3-32b",
         ] if m
     ]
 else:
@@ -214,43 +216,43 @@ COMMAND_CATEGORIES = {
         "desc": "Нейросеть, автоответчик в ЛС, AFK-режим, выбор/рандом и поиск по переписке.",
         "commands": {
             "ai": {
-                "btn": ".ai — Спросить ИИ",
+                "btn": "🤖 Вопрос нейросети",
                 "syntax": ".ai [вопрос]",
                 "desc": "Отвечает на любой вопрос прямо в чате без лишней воды.",
                 "example": ".ai сколько цифр в числе пи?"
             },
             "autoreply": {
-                "btn": ".autoreply — Автоответчик",
+                "btn": "💬 ИИ-автоответчик",
                 "syntax": ".autoreply on / off",
                 "desc": "Включает или выключает ИИ-секретаря, который общается с собеседниками, пока тебя нет.",
                 "example": ".autoreply on"
             },
             "prompt": {
-                "btn": ".prompt — Свой промпт",
+                "btn": "📝 Характер и промпт ИИ",
                 "syntax": ".prompt [текст] / .prompt reset",
                 "desc": "Задаёт собственный характер или инструкцию для ИИ-автоответчика.",
                 "example": ".prompt Общайся легко и с юмором"
             },
             "afk": {
-                "btn": ".afk / .unafk — Отошёл",
+                "btn": "💤 Режим AFK (Отошёл)",
                 "syntax": ".afk [причина]  |  .unafk",
                 "desc": "Включает статус «Отошёл». При первом сообщении собеседника бот предупредит его, а когда ты напишешь — выключит AFK.",
                 "example": ".afk ушёл спать до утра"
             },
             "rand_pick": {
-                "btn": ".roll / .choose — Рандом и выбор",
+                "btn": "🎲 Случайное число и выбор",
                 "syntax": ".roll [макс]  |  .choose a, b, c",
                 "desc": "Выдаёт случайное число (.roll) или выбирает один вариант из списка через запятую (.choose).",
                 "example": ".choose пицца, роллы, бургер"
             },
             "find": {
-                "btn": ".find — Поиск по кэшу",
+                "btn": "🔎 Поиск по сообщениям",
                 "syntax": ".find [слово]",
                 "desc": "Ищет сообщения по ключевому слову среди сохранённых сообщений текущего чата.",
                 "example": ".find пароль"
             },
             "stats": {
-                "btn": ".stats — Статистика чата",
+                "btn": "📊 Статистика чата",
                 "syntax": ".stats",
                 "desc": "Показывает количество сообщений в кэше, очередь автоудаления, статус мута, AFK и ИИ.",
                 "example": ".stats"
@@ -262,31 +264,31 @@ COMMAND_CATEGORIES = {
         "desc": "Таймер автоудаления, зачистка чата, мут и быстрые заметки.",
         "commands": {
             "autodel": {
-                "btn": ".autodel — Автоудаление",
+                "btn": "⏳ Таймер автоудаления",
                 "syntax": ".autodel 10s / 30m / 1h / 1d / off",
                 "desc": "Автоматически удаляет входящие сообщения собеседника через заданное время.",
                 "example": ".autodel 1h"
             },
             "clear_all": {
-                "btn": ".clear_all — Очистить чат",
+                "btn": "🧹 Полная очистка чата",
                 "syntax": ".clear_all",
                 "desc": "Очищает кэш текущего чата и удаляет все доступные боту сообщения в переписке.",
                 "example": ".clear_all"
             },
             "mute": {
-                "btn": ".mute / .unmute — Мут",
+                "btn": "🔇 Мут собеседника",
                 "syntax": ".mute  |  .unmute",
                 "desc": "Моментально удаляет все новые сообщения собеседника в текущем чате.",
                 "example": ".mute"
             },
             "note": {
-                "btn": ".note / .get — Заметки",
+                "btn": "📌 Создать / открыть заметку",
                 "syntax": ".note [имя] [текст]  |  .get [имя]",
                 "desc": "Сохраняет быструю текстовую заметку для этого чата и достаёт её по имени.",
                 "example": ".note карта 2200 7000 0000 0000"
             },
             "notes": {
-                "btn": ".notes / .delnote — Список",
+                "btn": "🗂 Список и удаление заметок",
                 "syntax": ".notes  |  .delnote [имя]",
                 "desc": "Показывает список всех сохранённых заметок в чате или удаляет выбранную.",
                 "example": ".notes"
@@ -298,37 +300,37 @@ COMMAND_CATEGORIES = {
         "desc": "Стикер-цитаты, калькулятор, анимации текста, сердечки и режим тролля.",
         "commands": {
             "q": {
-                "btn": ".q — Стикер-цитата",
+                "btn": "🖼 Стикер-цитата из сообщения",
                 "syntax": ".q (в ответ на сообщение)",
                 "desc": "Делает красивый стикер-цитату с аватаркой и текстом сообщения по шаблону с анимацией ожидания и кешем.",
                 "example": "Ответь на любое сообщение текстом .q"
             },
             "calc": {
-                "btn": ".calc — Калькулятор",
+                "btn": "🧮 Интерактивный калькулятор",
                 "syntax": ".calc",
                 "desc": "Открывает интерактивный кнопочный калькулятор прямо в чате.",
                 "example": ".calc"
             },
             "anim": {
-                "btn": ".f / .hack / .wave / .love / .glitch / .matrix / .snake / .font / .neon",
+                "btn": "✨ Анимации текста",
                 "syntax": ".f / .hack / .wave / .love / .glitch / .matrix / .snake / .font / .neon [текст]",
-                "desc": "Анимирует твоё сообщение в реальном времени: матричный набор, взлом, волна, сердца, глитч, матрица, змейка 🐍, перебор всех шрифтов и радужный неон.",
+                "desc": "Анимирует твоё сообщение в реальном времени: набор (.f), взлом (.hack), волна (.wave), сердца (.love), глитч (.glitch), матрица (.matrix), змейка (.snake), шрифты (.font) и неон (.neon).",
                 "example": ".snake привет как дела"
             },
             "heart": {
-                "btn": ".l — Сердечко с текстом",
-                "syntax": ".l [текст]",
-                "desc": "Оформляет текст рамкой из сердечек.",
-                "example": ".l скучаю"
+                "btn": "❤️ Сердечки с текстом",
+                "syntax": ".l [1/2/3/4] [текст]",
+                "desc": "Оформляет текст красивой рамкой из сердечек. Варианты: 1 (красное), 2 (нежно-розовое), 3 (фиолетовое), 4 (голубое).",
+                "example": ".l 2 скучаю"
             },
             "troll": {
-                "btn": ".troll — Режим тролля",
+                "btn": "😈 Авто-троллинг сообщений",
                 "syntax": ".troll [anime / boomer / caps / goblin / drama] [сек]",
                 "desc": "На заданное число секунд (по умолчанию 30) применяет случайные изменения к твоим сообщениям: аниме, злой ворчун (boomer), капс, гоблин или драма.",
                 "example": ".troll boomer 60"
             },
             "spam": {
-                "btn": ".spam — Спам с шкалой",
+                "btn": "📤 Повтор сообщений со шкалой",
                 "syntax": ".spam [кол-во] [текст]",
                 "desc": "Отправляет сообщение от 1 до 50 раз с живым прогресс-баром.",
                 "example": ".spam 5 просыпайся"
@@ -340,37 +342,37 @@ COMMAND_CATEGORIES = {
         "desc": "Интерактивные игры на двоих прямо в личной переписке.",
         "commands": {
             "ttt": {
-                "btn": ".x — Крестики-нолики",
+                "btn": "❌⭕ Крестики-нолики",
                 "syntax": ".x",
                 "desc": "Классические крестики-нолики 3×3 на инлайн-кнопках против собеседника.",
                 "example": ".x"
             },
             "bs": {
-                "btn": ".s — Морской бой",
+                "btn": "🚢 Морской бой 5×5",
                 "syntax": ".s",
                 "desc": "Морской бой 5×5 с ручной или автоматической расстановкой 4 кораблей.",
                 "example": ".s"
             },
             "words": {
-                "btn": ".w — Игра в слова",
+                "btn": "🔤 Игра в слова",
                 "syntax": ".w  |  .w stop",
                 "desc": "Цепочка слов по очереди на последнюю букву предыдущего слова (с проверкой повторов).",
                 "example": ".w"
             },
             "duel": {
-                "btn": ".duel — Ковбойская дуэль",
+                "btn": "🤠 Дуэль на реакцию",
                 "syntax": ".duel",
                 "desc": "Дуэль на реакцию: ждёте сигнал «ОГОНЬ!» и жмёте на курок быстрее соперника.",
                 "example": ".duel"
             },
             "dice": {
-                "btn": ".b — Кости (до 3 побед)",
+                "btn": "🎲 Кости до 3 побед",
                 "syntax": ".b",
                 "desc": "Поочерёдный бросок кубика (1–6) по раундам до 3 побед.",
                 "example": ".b"
             },
             "rps_or": {
-                "btn": ".rps / .or — КНБ и Монетка",
+                "btn": "✂️ Камень-ножницы-бумага и Монетка",
                 "syntax": ".rps  |  .or",
                 "desc": "Камень-ножницы-бумага (.rps) или подбрасывание монетки Орёл/Решка (.or).",
                 "example": ".rps"
@@ -466,9 +468,18 @@ def is_bot_deleted(conn_id: str | None, msg_id: int | None) -> bool:
 
 
 def clean_ai_text(raw: str) -> str:
-    cleaned = re.sub(r"\*{1,3}([^*\n]+?)\*{1,3}", r"\1", raw)
+    cleaned = re.sub(r"```[\s\S]*?```", "", raw)
+    cleaned = re.sub(r"`([^`\n]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"\*{1,3}([^*\n]+?)\*{1,3}", r"\1", cleaned)
     cleaned = cleaned.replace("**", "").replace("__", "")
     cleaned = re.sub(r"(?m)^#{1,4}\s+", "", cleaned)
+    code_markers = (
+        "local ", "game:GetService", "workspace.", "function(", "function ",
+        "def ", "import ", "console.log", "document.", "return end", "end)",
+        "Instance.new", "Players.LocalPlayer", "while true do", "for i ="
+    )
+    if any(m in cleaned for m in code_markers):
+        return "Код и скрипты я не пишу — могу ответить только обычным текстом без кода."
     return cleaned.strip()
 
 
@@ -752,18 +763,27 @@ async def safe_delete_own_msg(msg: Message | None):
         pass
 
 
-def make_heart_text(text: str) -> str:
+HEART_VARIANTS = {
+    "1": ("🖤", "❤️", "✨"),      # Классическое красное на тёмном фоне
+    "2": ("🤍", "💖", "🌸"),      # Нежно-розовое на белом фоне
+    "3": ("🌌", "💜", "🔮"),      # Неоново-фиолетовое
+    "4": ("🖤", "🩵", "💎"),      # Ледяное голубое
+}
+
+
+def make_heart_text(text: str, variant: str = "1") -> str:
+    bg, fg, corner = HEART_VARIANTS.get(variant, HEART_VARIANTS["1"])
     heart = (
-        "💝💝💝💝💝💝💝💝💝\n"
-        "💝💝❤️❤️💝❤️❤️💝💝\n"
-        "💝❤️❤️❤️❤️❤️❤️❤️💝\n"
-        "💝❤️❤️❤️❤️❤️❤️❤️💝\n"
-        "💝💝❤️❤️❤️❤️❤️💝💝\n"
-        "💝💝💝❤️❤️❤️💝💝💝\n"
-        "💝💝💝💝❤️💝💝💝💝\n"
-        "💝💝💝💝💝💝💝💝💝"
+        f"{corner}{bg*7}{corner}\n"
+        f"{bg*2}{fg*2}{bg}{fg*2}{bg*2}\n"
+        f"{bg}{fg*7}{bg}\n"
+        f"{bg}{fg*7}{bg}\n"
+        f"{bg*2}{fg*5}{bg*2}\n"
+        f"{bg*3}{fg*3}{bg*3}\n"
+        f"{bg*4}{fg}{bg*4}\n"
+        f"{corner}{bg*7}{corner}"
     )
-    return f"{heart}\n\n{text}"
+    return f"{heart}\n\n💌 <b>{escape_html(text)}</b>"
 
 
 def render_quote_pillow_fallback(author: str, quote_text: str) -> bytes:
@@ -928,9 +948,10 @@ async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | N
 
 BLITZ_AI_SYSTEM_PROMPT = (
     "Ты точный, лаконичный и живой помощник в чате. Отвечай строго по сути вопроса — 1–2 коротких предложения.\n"
-    "ВАЖНО:\n"
-    "- Не расписывай длинные пошаговые решения, не пиши код, доказательства и полотна текста, особенно на хитрые или "
-    "провокационные вопросы вроде «как у тебя получилось это число?» или «распиши подробно» — дай суть в 1–2 предложения.\n"
+    "СТРОГИЕ ЗАПРЕТЫ:\n"
+    "- НИКОГДА не пиши код, скрипты (включая Roblox / Lua / Python / JS / C++ / HTML и любые другие), команды терминала и пошаговые листинги. "
+    "Если просят написать скрипт или код — вежливо откажи в 1 предложении без кода.\n"
+    "- Не расписывай длинные пошаговые решения, доказательства и полотна текста — дай суть в 1–2 предложения.\n"
     "- Без вступлений («Конечно!», «Отличный вопрос!»), без списков и без markdown-звёздочек (** или *).\n"
     "- Отвечай на русском языке."
 )
@@ -1023,7 +1044,8 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 140) -> 
                         cached_fast_model = None
                     continue
 
-    if llmf is not None:
+    # Если Groq / внешний API ключ не задан — используем локальный llmf как резерв
+    if not AI_API_KEY and llmf is not None:
         try:
             llmf_ans = await asyncio.wait_for(
                 asyncio.to_thread(_call_llmf_sync, messages, max_tokens),
@@ -1047,8 +1069,9 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
         "1. Общайся как живой собеседник-помощник владельца (не выдавай себя за самого владельца), "
         "поддерживай разговор, реагируй на смысл слов собеседника и при необходимости задавай короткий вопрос в ответ (1–3 предложения).\n"
         "2. Не пиши шаблонные отписки вроде «Владелец не в сети, я передам сообщение» на каждое сообщение — веди живую беседу.\n"
-        "3. Без звёздочек (** или *).\n"
-        "4. На прямые угрозы или незаконные запросы отвечай спокойно и нейтрально без поддержки."
+        "3. НИКОГДА не пиши код и скрипты (ни для Roblox, ни на любом языке программирования). Если просят код или скрипт — коротко откажи.\n"
+        "4. Без звёздочек (** или *).\n"
+        "5. На прямые угрозы или незаконные запросы отвечай спокойно и нейтрально без поддержки."
     )
     system_prompt = base_prompt + dialog_rules
 
@@ -1618,50 +1641,45 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
             await safe_edit_text(msg, f"🐍 <b>{safe_target}</b>", parse_mode="HTML")
 
         elif mode == "font":
-            font_labels = [
-                "𝐁𝐨𝐥𝐝", "𝐼𝑡𝑎𝑙𝑖𝑐", "𝑩𝒐𝒍𝒅 𝑰𝒕𝒂𝒍𝒊𝒄", "𝒮𝒸𝓇𝒾𝓅𝓉",
-                "𝓑𝓸𝓵𝓭 𝓢𝓬𝓻𝓲𝓹𝓽", "𝔊𝔬𝔱𝔥𝔦𝔠", "𝔻𝕠𝕦𝕓𝕝𝕖", "𝙼𝚘𝚗𝚘", "Ⓒⓘⓡⓒⓛⓔ"
+            # Без названий шрифтов: меняем по 1 букве на свой шрифт за короткое число шагов
+            mapped_base = target_text.translate(_RU_TO_LAT_LOOKALIKE)
+            char_tables = [
+                _FONT_TABLES[0],
+                _FONT_TABLES[1],
+                _FONT_TABLES[3],
+                _FONT_TABLES[5],
+                _FONT_TABLES[6],
+                _FONT_TABLES[7],
             ]
-            html_styles = [
-                lambda s: f"<b>{s}</b>",
-                lambda s: f"<i>{s}</i>",
-                lambda s: f"<b><i>{s}</i></b>",
-                lambda s: f"<u>{s}</u>",
-                lambda s: f"<code>{s}</code>",
-                lambda s: f"<b><u>{s}</u></b>",
-                lambda s: f"<i><u>{s}</u></i>",
-                lambda s: f"<code>{s}</code>",
-                lambda s: f"<b>{s}</b>",
-            ]
-            for idx in range(len(_FONT_TABLES)):
-                styled = escape_html(_stylize_font_frame(target_text, idx))
-                wrapped = html_styles[idx](styled)
-                await safe_edit_text(
-                    msg,
-                    f"🔤 <i>[{font_labels[idx]}]</i>\\n{wrapped}",
-                    parse_mode="HTML"
-                )
-                await asyncio.sleep(0.36)
+            current_chars = list(mapped_base)
+            letter_indices = [i for i, ch in enumerate(mapped_base) if ch.isalnum()]
+            total_letters = len(letter_indices)
+            step = max(1, (total_letters + 5) // 6) if total_letters else 1
+            for start in range(0, total_letters, step):
+                for pos in letter_indices[start:start + step]:
+                    ch = mapped_base[pos]
+                    tbl = char_tables[pos % len(char_tables)]
+                    current_chars[pos] = ch.translate(tbl)
+                frame_str = escape_html("".join(current_chars))
+                await safe_edit_text(msg, f"✨ <b>{frame_str}</b>", parse_mode="HTML")
+                await asyncio.sleep(0.38)
             await safe_edit_text(msg, f"✨ <b>{safe_target}</b>", parse_mode="HTML")
 
         elif mode == "neon":
-            gems = ["💎", "🔮", "🌈", "⚡", "🔥", "💫", "✨", "🌟"]
+            # Короткая неоновая рамка (3 кубика), чтобы не переносилась на 2 строку на мобильном
+            gems = ["💎", "🔮", "⚡", "🔥", "✨", "🌟"]
             bars = [
-                "🟥🟧🟨🟩🟦🟪",
-                "🟧🟨🟩🟦🟪🟥",
-                "🟨🟩🟦🟪🟥🟧",
-                "🟩🟦🟪🟥🟧🟨",
-                "🟦🟪🟥🟧🟨🟩",
-                "🟪🟥🟧🟨🟩🟦",
-                "💎✨🌈💫🔥⚡",
-                "⚡🔥💫🌈✨💎",
+                "🟥🟧🟨",
+                "🟧🟨🟩",
+                "🟨🟩🟦",
+                "🟩🟦🟪",
+                "🟦🟪🟥",
+                "🟪🟥🟧",
             ]
-            n = len(target_text)
-            for f_idx in range(10):
+            for f_idx in range(7):
                 bar = bars[f_idx % len(bars)]
                 g1 = gems[f_idx % len(gems)]
-                g2 = gems[(f_idx + 3) % len(gems)]
-                # Переливающаяся волна регистра + подсветка символов
+                g2 = gems[(f_idx + 2) % len(gems)]
                 wave_chars = []
                 for idx, ch in enumerate(target_text):
                     if ch.isalpha():
@@ -1669,18 +1687,13 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                     else:
                         wave_chars.append(ch)
                 shimmer = escape_html("".join(wave_chars))
-                if f_idx % 3 == 0:
-                    body = f"<b><u>{shimmer}</u></b>"
-                elif f_idx % 3 == 1:
-                    body = f"<b><i>{shimmer}</i></b>"
-                else:
-                    body = f"<code>{shimmer}</code>"
+                body = f"<b>{shimmer}</b>" if f_idx % 2 == 0 else f"<b><i>{shimmer}</i></b>"
                 await safe_edit_text(
                     msg,
-                    f"{bar}\\n{g1} {body} {g2}\\n{bar[::-1]}",
+                    f"{bar}\n{g1} {body} {g2}",
                     parse_mode="HTML"
                 )
-                await asyncio.sleep(0.34)
+                await asyncio.sleep(0.35)
             await safe_edit_text(msg, f"🌈 <b>{safe_target}</b> 🌈", parse_mode="HTML")
 
     except Exception as e:
@@ -2034,7 +2047,7 @@ async def handle_business_message(message: Message, bot: Bot):
             else:
                 await safe_edit_text(
                     wait_msg,
-                    "⏳ Произошла попытка, повторите позже.",
+                    "⏳ Произошла ошибка, повторите позже.",
                     parse_mode="HTML"
                 )
             return
@@ -2386,10 +2399,16 @@ async def handle_business_message(message: Message, bot: Bot):
             return
 
         elif text_lower.startswith(".l "):
-            heart_text = text[3:].strip()
-            if heart_text:
-                await safe_delete_business_msg(bot, conn_id, message.message_id)
-                await send_business_reply(message, make_heart_text(heart_text))
+            raw_arg = text[3:].strip()
+            if raw_arg:
+                parts = raw_arg.split(maxsplit=1)
+                if len(parts) == 2 and parts[0] in HEART_VARIANTS:
+                    variant, heart_text = parts[0], parts[1].strip()
+                else:
+                    variant, heart_text = "1", raw_arg
+                if heart_text:
+                    await safe_delete_business_msg(bot, conn_id, message.message_id)
+                    await send_business_reply(message, make_heart_text(heart_text, variant=variant), parse_mode="HTML")
             return
 
         anim_prefixes = [
