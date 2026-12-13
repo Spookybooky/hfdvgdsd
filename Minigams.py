@@ -14,6 +14,11 @@ try:
 except ImportError:
     llmf = None
 
+try:
+    from words_dict import RU_WORDS as _DICT_RU, EN_WORDS as _DICT_EN
+except ImportError:
+    _DICT_RU, _DICT_EN = set(), set()
+
 games_router = Router()
 
 # Хранилища активных игровых сессий в памяти
@@ -471,10 +476,6 @@ def _bs_setup_kb(game_id: str, ships: set[int]) -> InlineKeyboardMarkup:
 
 
 def _bs_chat_battle_kb(game_id: str, game: dict) -> InlineKeyboardMarkup:
-    """
-    Поле в общем чате показывает флот ЗАЩИЩАЮЩЕГОСЯ игрока (того, в кого сейчас стреляют).
-    Корабли скрыты до попадания: видны только промахи (•) и попадания (💥).
-    """
     shooter = game["turn"]
     target = "p2" if shooter == "p1" else "p1"
     target_ships = game[target]["ships"]
@@ -592,7 +593,6 @@ async def _start_bs_battle_in_chat(bot, game_id: str):
     game["phase"] = "battle"
     game["turn"] = "p1"
 
-    # Уведомляем в ЛС, что можно возвращаться в чат
     for pkey in ("p1", "p2"):
         if game[pkey].get("dm_msg_id"):
             await _safe_edit(
@@ -608,7 +608,6 @@ async def _start_bs_battle_in_chat(bot, game_id: str):
                 None
             )
 
-    # Возвращаем игру в исходный чат (обновляем сообщение лобби полем для стрельбы)
     await _safe_edit(
         bot,
         game["conn_id"],
@@ -621,7 +620,6 @@ async def _start_bs_battle_in_chat(bot, game_id: str):
 
 @games_router.message(CommandStart(deep_link=True))
 async def cmd_bs_dm_deeplink(message: Message):
-    """Перехватывает переход по кнопке /start bs_<game_id> в ЛС с ботом."""
     parts = (message.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
     if payload.startswith("bs_"):
@@ -629,7 +627,6 @@ async def cmd_bs_dm_deeplink(message: Message):
 
 
 async def handle_bs_dm_start(message: Message, payload: str) -> bool:
-    """Вызывается при /start bs_<game_id> в ЛС у бота."""
     if not payload.startswith("bs_"):
         return False
     game_id = payload[3:].strip()
@@ -827,7 +824,6 @@ async def cb_bs_shot(callback: CallbackQuery):
     game[target]["hits"].add(idx)
     is_hit = idx in game[target]["ships"]
 
-    # Проверка полной победы
     if game[target]["ships"].issubset(game[target]["hits"]):
         winner_name = game[shooter]["name"]
         loser_name = game[target]["name"]
@@ -1154,7 +1150,6 @@ async def cb_basket(callback: CallbackQuery):
     if chat_id not in basket_games:
         return
 
-    # В Telegram для 🏀 значения 4 и 5 означают точное попадание в кольцо
     scored = val in (4, 5)
     if scored:
         game[f"{active_key}_score"] += 1
@@ -1212,14 +1207,13 @@ async def cb_basket(callback: CallbackQuery):
 # 6. БОУЛИНГ / КЕГЛИ (.bw / .bowl) — ЭМОДЗИ 🎳, СТРАЙК = +5 БАЛЛОВ
 # =====================================================================
 BOWL_ROUNDS = 3
-# Соответствие значения Telegram 🎳 (1..6) количеству сбитых кеглей
 _BOWL_PINS_MAP = {
-    1: 0,  # желоб (мимо)
-    2: 1,  # 1 кегля
-    3: 3,  # 3 кегли
-    4: 4,  # 4 кегли
-    5: 5,  # 5 кеглей
-    6: 6,  # СТРАЙК (все 6 кеглей)
+    1: 0,
+    2: 1,
+    3: 3,
+    4: 4,
+    5: 5,
+    6: 6,
 }
 
 
@@ -1611,11 +1605,22 @@ def _get_ai_http_session() -> aiohttp.ClientSession:
 
 async def _check_word_exists_ai(word: str, lang: str) -> bool:
     """
-    Быстрая проверка слова через Groq/OpenAI-совместимый API (keep-alive сессия, fast-модель) или llmf.
+    Сначала проверяет локальный словарь words_dict.py (без задержек и лимитов),
+    при отсутствии локального словаря — через Groq/OpenAI-совместимый API или llmf.
     """
     cache_key = (lang, word)
     if cache_key in word_valid_cache:
         return word_valid_cache[cache_key]
+
+    if word in STOP_WORDS:
+        word_valid_cache[cache_key] = False
+        return False
+
+    local_dict = _DICT_RU if lang == "ru" else _DICT_EN
+    if local_dict:
+        is_valid = word in local_dict
+        word_valid_cache[cache_key] = is_valid
+        return is_valid
 
     lang_code = "RU" if lang == "ru" else "EN"
     prompt = f"[{lang_code}] Real dictionary word: {word}? Answer YES or NO."
@@ -2004,10 +2009,9 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
 
         cur_token = w_game.get("round_token", 0)
 
-        # Проверка существования слова через ИИ / llmf
+        # Проверка существования слова через локальный словарь / ИИ / llmf
         exists_in_dict = await _check_word_exists_ai(clean_word, detected_lang)
 
-        # Если пока ИИ думал, время вышло или игру остановили / сменился раунд — слово НЕ засчитываем
         active_game = word_games.get(chat_id)
         if (
             not active_game
