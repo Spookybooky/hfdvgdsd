@@ -9,10 +9,7 @@ from aiogram import Router, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
-try:
-    import llmf
-except ImportError:
-    llmf = None
+
 
 try:
     from words_dict import RU_WORDS as _DICT_RU, EN_WORDS as _DICT_EN
@@ -1431,50 +1428,6 @@ _RU_VOWELS = set("аеёиоуыэюя")
 _EN_VOWELS = set("aeiouy")
 
 
-def _call_llmf_word_check_sync(prompt: str) -> str | None:
-    if llmf is None:
-        return None
-    try:
-        msgs = [
-            {"role": "system", "content": "Ты строгий орфографический словарь. Отвечай строго одним словом: YES или NO."},
-            {"role": "user", "content": prompt},
-        ]
-        if hasattr(llmf, "chat"):
-            try:
-                res = llmf.chat(msgs, max_tokens=8)
-            except TypeError:
-                res = llmf.chat(msgs)
-            if isinstance(res, str) and res.strip():
-                return res.strip()
-            if isinstance(res, dict):
-                txt = res.get("content") or res.get("text") or res.get("response")
-                if txt:
-                    return str(txt).strip()
-        if hasattr(llmf, "Client"):
-            client = llmf.Client()
-            if hasattr(client, "chat"):
-                try:
-                    res = client.chat(msgs, max_tokens=8)
-                except TypeError:
-                    res = client.chat(msgs)
-                if isinstance(res, str) and res.strip():
-                    return res.strip()
-                if isinstance(res, dict):
-                    txt = res.get("content") or res.get("text") or res.get("response")
-                    if txt:
-                        return str(txt).strip()
-        if hasattr(llmf, "generate"):
-            try:
-                res = llmf.generate(prompt, max_tokens=8)
-            except TypeError:
-                res = llmf.generate(prompt)
-            if res:
-                return str(res).strip()
-    except Exception as e:
-        logging.warning(f"llmf word check error: {e}")
-    return None
-
-
 WORD_TURN_TIMEOUT = 10  # секунд на ответ в игре .w
 
 
@@ -1592,12 +1545,43 @@ async def _start_word_timer(bot, conn_id: str | None, chat_id: int, w_game: dict
 
 _ai_http_session: aiohttp.ClientSession | None = None
 
+# Доступные модели onekey-ai.lol (по убыванию приоритета / скорости)
+ONEKEY_DEFAULT_MODELS = [
+    "deepseek-flash",
+    "gpt-6-astra",
+    "claude-haiku-5-5",
+    "gpt-6-luna",
+    "deepseek-v4-pro",
+]
+
+
+def _normalize_base_url(raw_url: str | None) -> str:
+    """
+    Очищает URL от случайной Markdown-разметки вида [https://...](https://...)
+    и приводит его к виду https://api.onekey-ai.lol/v1
+    """
+    url = (raw_url or "").strip()
+    if not url:
+        return "https://api.onekey-ai.lol/v1"
+    # Если скопировано в формате Markdown: [text](https://...)
+    md_match = re.search(r"\((https?://[^)\s]+)\)", url)
+    if md_match:
+        url = md_match.group(1)
+    else:
+        url_match = re.search(r"(https?://[^\s\]\)]+)", url)
+        if url_match:
+            url = url_match.group(1)
+    url = url.rstrip("/")
+    if not url.endswith("/v1"):
+        url = f"{url}/v1"
+    return url
+
 
 def _get_ai_http_session() -> aiohttp.ClientSession:
     global _ai_http_session
     if _ai_http_session is None or _ai_http_session.closed:
         _ai_http_session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=4.5),
+            timeout=aiohttp.ClientTimeout(total=6.0),
             connector=aiohttp.TCPConnector(limit=20, ttl_dns_cache=300),
         )
     return _ai_http_session
@@ -1621,52 +1605,57 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
     raw_answer: str | None = None
 
     api_key = (
-        os.getenv("AI_API_KEY")
+        os.getenv("ONEKEY_API_KEY")
+        or os.getenv("AI_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
         or os.getenv("GROQ_API_KEY")
         or os.getenv("OPENROUTER_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
         or ""
     ).strip()
 
     if api_key:
-        base_url = os.getenv("AI_BASE_URL", "https://api.onekey-ai.lol/v1").strip().rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url = f"{base_url}/v1"
-        model = (os.getenv("WORD_AI_MODEL") or os.getenv("AI_MODEL") or "deepseek-flash").strip()
-
+        base_url = _normalize_base_url(
+            os.getenv("AI_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://api.onekey-ai.lol/v1"
+        )
         url = f"{base_url}/chat/completions"
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": "Strict spellchecker. Reply ONLY YES or NO."},
-                {"role": "user", "content": prompt},
-            ],
-            "max_tokens": 5,
-            "temperature": 0.0,
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
         }
-        try:
-            session = _get_ai_http_session()
-            async with session.post(url, json=payload, headers=headers) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    choices = data.get("choices") or []
-                    if choices:
-                        raw_answer = (choices[0].get("message", {}).get("content") or "").strip()
-                else:
-                    err_txt = await resp.text()
-                    logging.warning(f"onekey-ai status {resp.status}: {err_txt[:200]}")
-        except Exception as e:
-            logging.warning(f"API проверка слова '{word}' не удалась: {e}")
 
-    if not raw_answer and llmf is not None:
-        try:
-            raw_answer = await asyncio.wait_for(
-                asyncio.to_thread(_call_llmf_word_check_sync, prompt),
-                timeout=3.5
-            )
-        except Exception:
-            raw_answer = None
+        env_model = (os.getenv("WORD_AI_MODEL") or os.getenv("AI_MODEL") or "").strip()
+        models_to_try = []
+        if env_model:
+            models_to_try.append(env_model)
+        for m in ONEKEY_DEFAULT_MODELS:
+            if m not in models_to_try:
+                models_to_try.append(m)
+
+        session = _get_ai_http_session()
+        for model in models_to_try[:3]:
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": "Strict spellchecker. Reply ONLY YES or NO."},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": 5,
+                "temperature": 0.0,
+            }
+            try:
+                async with session.post(url, json=payload, headers=headers) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        choices = data.get("choices") or []
+                        if choices:
+                            raw_answer = (choices[0].get("message", {}).get("content") or "").strip()
+                            if raw_answer:
+                                break
+                    else:
+                        err_txt = await resp.text()
+                        logging.warning(f"onekey-ai [{model}] status {resp.status}: {err_txt[:200]}")
+            except Exception as e:
+                logging.warning(f"Таймаут/сбой модели {model} ({url}): {e}")
 
     if raw_answer:
         ans_up = raw_answer.upper()
