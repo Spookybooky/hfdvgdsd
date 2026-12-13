@@ -26,7 +26,7 @@ ttt_games = {}          # .x — Крестики-нолики 3x3
 checkers_games = {}     # .sh / .checkers — Шашки 8x8
 bs_games = {}           # .s — Морской бой 5x5 (4 корабля): расстановка в ЛС -> бой в чате
 bs_user_map = {}        # user_id -> game_id (поиск активного морского боя игрока из ЛС)
-word_games = {}         # .w — Игра в слова (с проверкой существования слова через ИИ / llmf)
+word_games = {}         # .w — Игра в слова (с проверкой существования слова через ИИ / words_dict)
 word_valid_cache = {}   # (lang, word) -> bool
 duel_games = {}         # .duel — Ковбойская дуэль на реакцию
 dice_games = {}         # .b — Кости с настоящим эмодзи-кубиком 🎲
@@ -1423,7 +1423,7 @@ async def cb_coin(callback: CallbackQuery):
 
 
 # =====================================================================
-# 9. ПРОВЕРКА СЛОВ В ИГРЕ .w ЧЕРЕЗ ИИ / llmf (СЛОВАРНЫЙ КОНТРОЛЬ)
+# 9. ПРОВЕРКА СЛОВ В ИГРЕ .w ЧЕРЕЗ ONEKEY-AI / LLMF + ЗАПАСНОЙ СЛОВАРЬ
 # =====================================================================
 _RU_WORD_RE = re.compile(r"^[а-яё]+(?:-[а-яё]+)?$")
 _EN_WORD_RE = re.compile(r"^[a-z]+(?:-[a-z]+)?$")
@@ -1597,7 +1597,7 @@ def _get_ai_http_session() -> aiohttp.ClientSession:
     global _ai_http_session
     if _ai_http_session is None or _ai_http_session.closed:
         _ai_http_session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=4.0),
+            timeout=aiohttp.ClientTimeout(total=4.5),
             connector=aiohttp.TCPConnector(limit=20, ttl_dns_cache=300),
         )
     return _ai_http_session
@@ -1605,8 +1605,8 @@ def _get_ai_http_session() -> aiohttp.ClientSession:
 
 async def _check_word_exists_ai(word: str, lang: str) -> bool:
     """
-    Сначала проверяет локальный словарь words_dict.py (без задержек и лимитов),
-    при отсутствии локального словаря — через Groq/OpenAI-совместимый API или llmf.
+    Проверяет существование слова через ИИ (onekey-ai.lol / OpenAI-совместимый API),
+    при отсутствии API-ключа или сбое — использует запасной локальный словарь words_dict.py.
     """
     cache_key = (lang, word)
     if cache_key in word_valid_cache:
@@ -1616,15 +1616,8 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
         word_valid_cache[cache_key] = False
         return False
 
-    local_dict = _DICT_RU if lang == "ru" else _DICT_EN
-    if local_dict:
-        is_valid = word in local_dict
-        word_valid_cache[cache_key] = is_valid
-        return is_valid
-
     lang_code = "RU" if lang == "ru" else "EN"
     prompt = f"[{lang_code}] Real dictionary word: {word}? Answer YES or NO."
-
     raw_answer: str | None = None
 
     api_key = (
@@ -1636,15 +1629,10 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
     ).strip()
 
     if api_key:
-        is_groq = api_key.startswith("gsk_")
-        base_url = os.getenv(
-            "AI_BASE_URL",
-            "https://api.groq.com/openai/v1" if is_groq else "https://openrouter.ai/api/v1"
-        ).strip().rstrip("/")
-        model = (
-            os.getenv("WORD_AI_MODEL")
-            or ("llama-3.1-8b-instant" if is_groq else os.getenv("AI_MODEL", "google/gemini-2.0-flash-lite-preview-02-05:free"))
-        ).strip()
+        base_url = os.getenv("AI_BASE_URL", "https://api.onekey-ai.lol/v1").strip().rstrip("/")
+        if not base_url.endswith("/v1"):
+            base_url = f"{base_url}/v1"
+        model = (os.getenv("WORD_AI_MODEL") or os.getenv("AI_MODEL") or "deepseek-flash").strip()
 
         url = f"{base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -1654,7 +1642,7 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
                 {"role": "system", "content": "Strict spellchecker. Reply ONLY YES or NO."},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": 3,
+            "max_tokens": 5,
             "temperature": 0.0,
         }
         try:
@@ -1665,6 +1653,9 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
                     choices = data.get("choices") or []
                     if choices:
                         raw_answer = (choices[0].get("message", {}).get("content") or "").strip()
+                else:
+                    err_txt = await resp.text()
+                    logging.warning(f"onekey-ai status {resp.status}: {err_txt[:200]}")
         except Exception as e:
             logging.warning(f"API проверка слова '{word}' не удалась: {e}")
 
@@ -1683,9 +1674,11 @@ async def _check_word_exists_ai(word: str, lang: str) -> bool:
         word_valid_cache[cache_key] = is_valid
         return is_valid
 
-    if re.search(r"(.)\1\1", word):
-        return False
-    return True
+    local_dict = _DICT_RU if lang == "ru" else _DICT_EN
+    if local_dict:
+        return word in local_dict
+
+    return not bool(re.search(r"(.)\1\1", word))
 
 
 def _validate_word_entry(raw_text: str, lang: str | None) -> tuple[bool, str, str | None]:
@@ -1720,7 +1713,7 @@ def _validate_word_entry(raw_text: str, lang: str | None) -> tuple[bool, str, st
 
 
 # =====================================================================
-# 10. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .s, .w, .duel, .b, .bb, .bw, .rps, .or)
+# 10. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .s, .sh, .w, .duel, .b, .bb, .bw, .rps, .or)
 # =====================================================================
 async def handle_game_text(message: Message, owner_id: int) -> bool:
     chat_id = message.chat.id
@@ -2009,7 +2002,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
 
         cur_token = w_game.get("round_token", 0)
 
-        # Проверка существования слова через локальный словарь / ИИ / llmf
+        # Проверка существования слова через ИИ (onekey-ai.lol) / запасной словарь
         exists_in_dict = await _check_word_exists_ai(clean_word, detected_lang)
 
         active_game = word_games.get(chat_id)
