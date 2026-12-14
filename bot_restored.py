@@ -41,15 +41,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не задан!")
 
-GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
-_raw_ai_key = (
-    GROQ_API_KEY
-    or os.getenv("AI_API_KEY")
-    or os.getenv("OPENROUTER_API_KEY")
-    or os.getenv("OPENAI_API_KEY")
-    or ""
-).strip()
-AI_API_KEY = _raw_ai_key
+AI_API_KEY = (os.getenv("AI_API_KEY") or "").strip().strip('"').strip("'")
+
 
 def _sanitize_base_url(raw: str) -> str:
     s = (raw or "").strip().strip('"').strip("'")
@@ -62,40 +55,12 @@ def _sanitize_base_url(raw: str) -> str:
             s = m2.group(1)
     return s.rstrip("/")
 
-_env_base_url = _sanitize_base_url(os.getenv("AI_BASE_URL") or "")
-_is_groq = bool(GROQ_API_KEY) or AI_API_KEY.startswith("gsk_") or ("groq.com" in _env_base_url.lower())
-AI_BASE_URL = _env_base_url or (
-    "https://api.groq.com/openai/v1" if _is_groq else "https://api.onekey-ai.lol/v1"
-)
 
-_env_model = (os.getenv("AI_MODEL") or "").strip().strip('"').strip("'")
-if _is_groq:
-    FAST_AI_MODELS = [
-        m for m in [
-            _env_model,
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-        ] if m
-    ]
-elif "onekey-ai" in AI_BASE_URL.lower():
-    FAST_AI_MODELS = [
-        m for m in [
-            _env_model,
-            "deepseek-flash",
-            "claude-haiku-5-5",
-            "deepseek-v4-pro",
-        ] if m
-    ]
-else:
-    FAST_AI_MODELS = [
-        m for m in [
-            _env_model,
-            "google/gemini-2.0-flash-lite-preview-02-05:free",
-            "google/gemma-3-27b-it:free",
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "openrouter/free",
-        ] if m
-    ]
+AI_BASE_URL = _sanitize_base_url(os.getenv("AI_BASE_URL") or "https://api.deepseek.com")
+if AI_BASE_URL and not AI_BASE_URL.endswith("/v1") and "deepseek.com" in AI_BASE_URL.lower():
+    AI_BASE_URL = f"{AI_BASE_URL}/v1"
+
+AI_MODEL = (os.getenv("AI_MODEL") or "deepseek-chat").strip().strip('"').strip("'")
 
 DATA_DIR = Path("/app/data") if Path("/app/data").exists() or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") else Path(".")
 try:
@@ -1059,62 +1024,41 @@ def _call_llmf_sync(messages: list[dict], max_tokens: int = 120) -> str | None:
     return None
 
 
-async def generate_llm_response(messages: list[dict], max_tokens: int = 140) -> str | None:
-    global cached_fast_model
+async def generate_llm_response(messages: list[dict], max_tokens: int = 160) -> str | None:
+    if not AI_API_KEY or not AI_BASE_URL or not AI_MODEL:
+        logging.warning("ИИ не настроен: проверь AI_API_KEY, AI_BASE_URL и AI_MODEL.")
+        return None
 
-    if AI_API_KEY:
-        url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
-        headers = {"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"}
+    url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {AI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": AI_MODEL,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.55,
+    }
 
-        ordered_models = []
-        if cached_fast_model:
-            ordered_models.append(cached_fast_model)
-        for m in FAST_AI_MODELS:
-            if m and m not in ordered_models:
-                ordered_models.append(m)
-
-        timeout = aiohttp.ClientTimeout(total=75, connect=15, sock_read=60)
+    timeout = aiohttp.ClientTimeout(total=45, connect=10, sock_read=35)
+    try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            for model_name in ordered_models:
-                payload = {
-                    "model": model_name,
-                    "messages": messages,
-                    "max_tokens": max_tokens,
-                    "temperature": 0.55,
-                }
-                try:
-                    async with session.post(url, json=payload, headers=headers) as resp:
-                        if resp.status != 200:
-                            err_txt = await resp.text()
-                            logging.warning(f"API {model_name} вернул {resp.status}: {err_txt[:160]}")
-                            if cached_fast_model == model_name:
-                                cached_fast_model = None
-                            continue
-                        data = await resp.json()
-                        choices = data.get("choices") or []
-                        if not choices:
-                            continue
-                        reply = (choices[0].get("message", {}).get("content") or "").strip()
-                        if reply:
-                            cached_fast_model = model_name
-                            return clean_ai_text(reply)
-                except Exception as e:
-                    logging.warning(f"Таймаут/сбой модели {model_name}: {e}")
-                    if cached_fast_model == model_name:
-                        cached_fast_model = None
-                    continue
-
-    # Если Groq / внешний API ключ не задан — используем локальный llmf как резерв
-    if not AI_API_KEY and llmf is not None:
-        try:
-            llmf_ans = await asyncio.wait_for(
-                asyncio.to_thread(_call_llmf_sync, messages, max_tokens),
-                timeout=25.0
-            )
-            if llmf_ans:
-                return clean_ai_text(llmf_ans)
-        except asyncio.TimeoutError:
-            logging.warning("llmf превысил лимит 25 сек и был прерван.")
+            async with session.post(url, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    err_txt = await resp.text()
+                    logging.warning(f"AI API ({AI_MODEL} @ {url}) вернул {resp.status}: {err_txt[:200]}")
+                    return None
+                data = await resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    return None
+                msg_obj = choices[0].get("message") or {}
+                reply = (msg_obj.get("content") or "").strip()
+                if reply:
+                    return clean_ai_text(reply)
+    except Exception as e:
+        logging.warning(f"Ошибка запроса к AI API ({AI_MODEL} @ {url}): {e}")
 
     return None
 
@@ -1164,10 +1108,13 @@ async def build_main_menu_keyboard(owner_id: int | None = None) -> InlineKeyboar
     rows = [
         [
             InlineKeyboardButton(text="📋 Команды", callback_data="cmd_cats"),
-            InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings")
+            InlineKeyboardButton(text="⚙️ Настройки бота", callback_data="open_settings")
         ],
         [
-            InlineKeyboardButton(text="🔌 Как подключить бота", callback_data="open_connect_guide"),
+            InlineKeyboardButton(text="🔌 Открыть настройки аккаунта", url="tg://settings"),
+        ],
+        [
+            InlineKeyboardButton(text="📖 Инструкция подключения", callback_data="open_connect_guide"),
             InlineKeyboardButton(text="💎 Тариф", callback_data="open_tariffs")
         ]
     ]
@@ -1218,19 +1165,18 @@ def build_command_detail_keyboard(cat_key: str) -> InlineKeyboardMarkup:
 
 def build_connect_guide_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔌 Подключить (@SpookyHelperbot)", url="https://t.me/SpookyHelperbot")],
+        [InlineKeyboardButton(text="⚙️ Открыть настройки Telegram", url="tg://settings")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
     ])
 
 
 CONNECT_GUIDE_TEXT = (
-    "🔌 <b>Как подключить бота к бизнес-аккаунту (Автоматизация чатов)</b>\n\n"
-    "Для работы бота в личных сообщениях требуется <b>Telegram Premium</b>:\n\n"
-    "1️⃣ Нажми кнопку <b>«🔌 Подключить»</b> ниже (или скопируй юзернейм <code>@SpookyHelperbot</code>).\n"
-    "2️⃣ Открой <b>Настройки Telegram</b> → <b>Telegram для бизнеса</b> (Telegram Business).\n"
-    "3️⃣ Перейди в раздел <b>Чат-боты</b> (Автоматизация чатов).\n"
-    "4️⃣ Вставь <code>@SpookyHelperbot</code> в поле выбора бота и нажми <b>Добавить / Сохранить</b>.\n"
-    "5️⃣ Выдай боту права на чтение, отправку и удаление сообщений — после этого он сразу пришлёт уведомление о подключении!"
+    "🔌 <b>Как подключить бота (Автоматизация чатов)</b>\n\n"
+    "Для работы бота в личных сообщениях нужен <b>Telegram Premium</b>:\n\n"
+    "1️⃣ Нажми кнопку <b>«⚙️ Открыть настройки Telegram»</b> ниже.\n"
+    "2️⃣ Перейди в раздел <b>Telegram для бизнеса</b> (Telegram Business) → <b>Чат-боты</b> (Автоматизация чатов).\n"
+    "3️⃣ Укажи юзернейм бота: <code>@SpookyHelperbot</code> (нажми, чтобы скопировать) и сохрани.\n"
+    "4️⃣ Выдай права на чтение, отправку и удаление сообщений — бот сразу пришлёт подтверждение!"
 )
 
 
@@ -1270,16 +1216,10 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     cfg = await get_user_settings(owner_id)
     del_status = "🟢 ВКЛ" if cfg["notify_deleted"] else "🔴 ВЫКЛ"
     edit_status = "🟢 ВКЛ" if cfg["notify_edited"] else "🔴 ВЫКЛ"
-    ai_status = "🟢 ВКЛ" if cfg["ai_autoreply"] else "🔴 ВЫКЛ"
-    ai_ready = "" if (AI_API_KEY or llmf is not None) else " (нужен AI_API_KEY или llmf)"
-    persona_title = PERSONAS[cfg["ai_persona"]]["title"]
 
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🗑 Уведомления об удалении: {del_status}", callback_data="cfg_toggle_deleted")],
         [InlineKeyboardButton(text=f"✏️ Уведомления об изменении: {edit_status}", callback_data="cfg_toggle_edited")],
-        [InlineKeyboardButton(text=f"🤖 ИИ-автоответчик: {ai_status}{ai_ready}", callback_data="cfg_toggle_ai")],
-        [InlineKeyboardButton(text=f"🎭 Характер автоответчика: {persona_title}", callback_data="cfg_cycle_persona")],
-        [InlineKeyboardButton(text=f"⏱ Задержка ИИ: {cfg['ai_idle_sec']} сек", callback_data="cfg_cycle_idle")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
     ])
 
@@ -1326,7 +1266,7 @@ async def cmd_start(message: Message):
         await message.answer(
             f"👋 <b>Главное меню</b>\n"
             f"Статус доступа: <b>{badge}</b>\n\n"
-            f"Выбери раздел ниже:",
+            f"{CONNECT_GUIDE_TEXT}",
             reply_markup=await build_main_menu_keyboard(owner_id),
             parse_mode="HTML"
         )
@@ -1588,7 +1528,7 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         await callback.message.edit_text(
             f"👋 <b>Главное меню</b>\n"
             f"Статус доступа: <b>{badge}</b>\n\n"
-            f"Выбери нужный раздел:",
+            f"{CONNECT_GUIDE_TEXT}",
             reply_markup=await build_main_menu_keyboard(owner_id),
             parse_mode="HTML"
         )
@@ -1664,9 +1604,7 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         cfg = await get_user_settings(owner_id)
         p_title = PERSONAS[cfg["ai_persona"]]["title"]
         await callback.message.edit_text(
-            f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
-            f"Характер ИИ: <b>{p_title}</b>\n"
-            f"Задержка ИИ: <b>{cfg['ai_idle_sec']} сек</b>",
+            "⚙️ <b>Настройки уведомлений</b>\n\nВыбери параметр:",
             reply_markup=await build_settings_keyboard(owner_id),
             parse_mode="HTML"
         )
@@ -1696,9 +1634,7 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     updated = await get_user_settings(owner_id)
     p_title = PERSONAS[updated["ai_persona"]]["title"]
     await callback.message.edit_text(
-        f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
-        f"Характер ИИ: <b>{p_title}</b>\n"
-        f"Задержка ИИ: <b>{updated['ai_idle_sec']} сек</b>",
+        "⚙️ <b>Настройки уведомлений</b>\n\nВыбери параметр:",
         reply_markup=await build_settings_keyboard(owner_id),
         parse_mode="HTML"
     )
@@ -2359,22 +2295,7 @@ async def handle_business_message(message: Message, bot: Bot):
             return
 
         elif text_lower.startswith(".autoreply"):
-            parts = text_lower.split(maxsplit=1)
-            arg = parts[1].strip() if len(parts) > 1 else ""
-            if arg in ("on", "вкл", "1"):
-                await update_user_setting(owner_id, "ai_autoreply", 1)
-                await send_business_reply(message, "🤖 ИИ-автоответчик в ЛС <b>включён</b>.", parse_mode="HTML")
-            elif arg in ("off", "выкл", "0"):
-                await update_user_setting(owner_id, "ai_autoreply", 0)
-                await send_business_reply(message, "🔴 ИИ-автоответчик в ЛС <b>выключен</b>.", parse_mode="HTML")
-            else:
-                st = "включён 🟢" if cfg["ai_autoreply"] else "выключен 🔴"
-                await send_business_reply(
-                    message,
-                    f"🤖 Статус ИИ-автоответчика: <b>{st}</b>\n"
-                    f"Управление: <code>.autoreply on</code> или <code>.autoreply off</code>",
-                    parse_mode="HTML"
-                )
+            await send_business_reply(message, "⏸ ИИ-автоответчик временно отключён. Доступна команда <code>.ai [вопрос]</code>.", parse_mode="HTML")
             return
 
         elif text_lower.startswith(".prompt"):
@@ -2759,26 +2680,7 @@ async def handle_business_message(message: Message, bot: Bot):
             parse_mode="HTML"
         )
 
-    if user_id != owner_id and text and cfg["ai_autoreply"]:
-        idle_sec = max(0, int(cfg["ai_idle_sec"]))
-        # Если владелец ещё не писал в этом чате с момента запуска, считаем точкой отсчёта первое входящее сообщение
-        if (owner_id, chat_id) not in last_owner_seen:
-            last_owner_seen[(owner_id, chat_id)] = now_ts
-        if owner_id not in last_owner_seen:
-            last_owner_seen[owner_id] = now_ts
-
-        idle_in_chat = now_ts - last_owner_seen[(owner_id, chat_id)]
-        since_last_ai = now_ts - last_ai_reply_ts.get((owner_id, chat_id), 0.0)
-
-        # Строго соблюдаем КД: с момента последнего сообщения владельца в чате И с прошлого ответа ИИ должно пройти >= ai_idle_sec
-        can_reply = (idle_sec == 0) or (idle_in_chat >= idle_sec and since_last_ai >= idle_sec)
-        if can_reply:
-            if await consume_ai_quota(owner_id):
-                last_ai_reply_ts[(owner_id, chat_id)] = now_ts
-                ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
-                if ai_reply:
-                    p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
-                    await send_business_reply(message, f"{p_icon} {ai_reply}")
+    # ИИ-автоответчик временно отключён — ИИ используется только по команде .ai
 
 
 @router.callback_query(F.data.startswith("calc_"))
