@@ -124,7 +124,11 @@ def init_db():
         "ALTER TABLE user_settings ADD COLUMN custom_prompt TEXT DEFAULT ''",
         "ALTER TABLE user_settings ADD COLUMN trial_started_at REAL DEFAULT 0",
         "ALTER TABLE user_settings ADD COLUMN sub_until REAL DEFAULT 0",
-        "ALTER TABLE user_settings ADD COLUMN ai_quota INTEGER DEFAULT 50",
+        "ALTER TABLE user_settings ADD COLUMN ai_quota INTEGER DEFAULT 0",
+        "ALTER TABLE user_settings ADD COLUMN ai_daily_used INTEGER DEFAULT 0",
+        "ALTER TABLE user_settings ADD COLUMN ai_daily_date TEXT DEFAULT ''",
+        "ALTER TABLE user_settings ADD COLUMN is_connected INTEGER DEFAULT 0",
+        "ALTER TABLE user_settings ADD COLUMN last_conn_id TEXT DEFAULT ''",
     ]:
         try:
             cur.execute(col_sql)
@@ -498,17 +502,28 @@ def clean_ai_text(raw: str) -> str:
     return cleaned.strip()
 
 
+DAILY_AI_LIMIT = 6
+
+
+def _today_str() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
 async def get_user_settings(owner_id: int) -> dict:
     row = await db_fetchone(
-        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt, trial_started_at, sub_until, ai_quota "
+        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt, "
+        "trial_started_at, sub_until, ai_quota, ai_daily_used, ai_daily_date, is_connected, last_conn_id "
         "FROM user_settings WHERE owner_id = ?",
         (owner_id,)
     )
     now_ts = time.time()
+    today = _today_str()
     if not row:
         await db_execute(
-            "INSERT OR IGNORE INTO user_settings (owner_id, trial_started_at, sub_until, ai_quota) VALUES (?, ?, 0, 50)",
-            (owner_id, now_ts)
+            "INSERT OR IGNORE INTO user_settings "
+            "(owner_id, trial_started_at, sub_until, ai_quota, ai_daily_used, ai_daily_date, is_connected, last_conn_id) "
+            "VALUES (?, ?, 0, 0, 0, ?, 0, '')",
+            (owner_id, now_ts, today)
         )
         return {
             "notify_deleted": True,
@@ -519,7 +534,11 @@ async def get_user_settings(owner_id: int) -> dict:
             "custom_prompt": "",
             "trial_started_at": now_ts,
             "sub_until": 0.0,
-            "ai_quota": 50,
+            "ai_quota": 0,
+            "ai_daily_used": 0,
+            "ai_daily_date": today,
+            "is_connected": False,
+            "last_conn_id": "",
         }
 
     trial_started = float(row[6] or 0.0)
@@ -527,7 +546,17 @@ async def get_user_settings(owner_id: int) -> dict:
         trial_started = now_ts
         await db_execute("UPDATE user_settings SET trial_started_at = ? WHERE owner_id = ?", (trial_started, owner_id))
 
-    quota_val = 50 if row[8] is None else int(row[8])
+    quota_val = 0 if row[8] is None else int(row[8])
+    daily_used = int(row[9] or 0)
+    daily_date = (row[10] or "").strip()
+    if daily_date != today:
+        daily_used = 0
+        daily_date = today
+        await db_execute(
+            "UPDATE user_settings SET ai_daily_used = 0, ai_daily_date = ? WHERE owner_id = ?",
+            (today, owner_id)
+        )
+
     persona = row[4] if row[4] in PERSONAS else "default"
     return {
         "notify_deleted": bool(row[0]),
@@ -539,6 +568,10 @@ async def get_user_settings(owner_id: int) -> dict:
         "trial_started_at": trial_started,
         "sub_until": float(row[7] or 0.0),
         "ai_quota": quota_val,
+        "ai_daily_used": daily_used,
+        "ai_daily_date": daily_date,
+        "is_connected": bool(row[11]),
+        "last_conn_id": row[12] or "",
     }
 
 
@@ -547,7 +580,8 @@ async def update_user_setting(owner_id: int, field: str, value):
     allowed = {
         "notify_deleted", "notify_edited", "ai_autoreply",
         "ai_idle_sec", "ai_persona", "custom_prompt",
-        "trial_started_at", "sub_until", "ai_quota"
+        "trial_started_at", "sub_until", "ai_quota",
+        "ai_daily_used", "ai_daily_date", "is_connected", "last_conn_id"
     }
     if field not in allowed:
         return
@@ -608,10 +642,13 @@ async def consume_ai_quota(owner_id: int) -> bool:
     if owner_id in ADMIN_IDS:
         return True
     cfg = await get_user_settings(owner_id)
-    if cfg["ai_quota"] <= 0:
-        return False
-    await update_user_setting(owner_id, "ai_quota", cfg["ai_quota"] - 1)
-    return True
+    if cfg["ai_daily_used"] < DAILY_AI_LIMIT:
+        await update_user_setting(owner_id, "ai_daily_used", cfg["ai_daily_used"] + 1)
+        return True
+    if cfg["ai_quota"] > 0:
+        await update_user_setting(owner_id, "ai_quota", cfg["ai_quota"] - 1)
+        return True
+    return False
 
 
 async def grant_ai_quota(owner_id: int, amount: int) -> int:
@@ -983,8 +1020,8 @@ async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | N
 
 
 BLITZ_AI_SYSTEM_PROMPT = (
-    "Отвечай кратко по сути (1–2 предложения на русском, без ** и *). "
-    "Никогда не пиши код и скрипты (включая Roblox/Lua/Python/JS) — при просьбе о коде коротко откажи."
+    "Отвечай предельно коротко: 1 лаконичное предложение (максимум 15-20 слов) на русском, без воды, списков, ** и *. "
+    "Код и скрипты не пиши."
 )
 
 
@@ -1030,22 +1067,24 @@ def _call_llmf_sync(messages: list[dict], max_tokens: int = 120) -> str | None:
     return None
 
 
-async def generate_direct_ai_response(messages: list[dict], max_tokens: int = 200) -> str | None:
+async def generate_direct_ai_response(messages: list[dict], max_tokens: int = 80) -> str | None:
     if not AI_API_KEY or not AI_BASE_URL or not AI_MODEL:
         logging.warning("ИИ для .ai не настроен: проверь AI_API_KEY, AI_BASE_URL и AI_MODEL.")
         return None
 
-    capped_tokens = min(int(max_tokens), 200)
+    # Защита от моделей рассуждений (reasoner), которые сжигают тысячи токенов на thinking
+    model_to_use = "deepseek-chat" if "reasoner" in AI_MODEL.lower() else AI_MODEL
+    capped_tokens = min(int(max_tokens), 80)
     url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
     headers = {
         "Authorization": f"Bearer {AI_API_KEY}",
         "Content-Type": "application/json",
     }
     payload = {
-        "model": AI_MODEL,
+        "model": model_to_use,
         "messages": messages,
         "max_tokens": capped_tokens,
-        "temperature": 0.55,
+        "temperature": 0.4,
     }
 
     timeout = aiohttp.ClientTimeout(total=45, connect=10, sock_read=35)
@@ -1134,7 +1173,7 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
         hist[:] = hist[-10:]
 
     messages = [{"role": "system", "content": system_prompt}] + hist
-    reply = await generate_groq_autoreply_response(messages, max_tokens=160)
+    reply = await generate_groq_autoreply_response(messages, max_tokens=90)
     if reply:
         hist.append({"role": "assistant", "content": reply})
         return reply
@@ -1149,23 +1188,20 @@ async def ask_ai_direct(question: str) -> str | None:
         {"role": "system", "content": BLITZ_AI_SYSTEM_PROMPT},
         {"role": "user", "content": question}
     ]
-    return await generate_direct_ai_response(messages, max_tokens=200)
+    return await generate_direct_ai_response(messages, max_tokens=80)
 
 
-async def build_main_menu_keyboard(owner_id: int | None = None) -> InlineKeyboardMarkup:
+async def build_main_menu_keyboard(owner_id: int | None = None, is_connected: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(text="📋 Команды", callback_data="cmd_cats"),
-            InlineKeyboardButton(text="⚙️ Настройки бота", callback_data="open_settings")
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings"),
+            InlineKeyboardButton(text="👑 ВИП", callback_data="open_tariffs"),
         ],
-        [
-            InlineKeyboardButton(text="🔌 Открыть настройки аккаунта", url="tg://settings"),
-        ],
-        [
-            InlineKeyboardButton(text="📖 Инструкция подключения", callback_data="open_connect_guide"),
-            InlineKeyboardButton(text="💎 Тариф", callback_data="open_tariffs")
-        ]
     ]
+    if not is_connected:
+        rows.append([InlineKeyboardButton(text="⚙️ Открыть настройки Telegram", url="tg://settings")])
+        rows.append([InlineKeyboardButton(text="📖 Инструкция подключения", callback_data="open_connect_guide")])
     if owner_id == PRIMARY_ADMIN_ID:
         rows.append([InlineKeyboardButton(text="🛡 Админ-панель", callback_data="admin_panel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1222,15 +1258,31 @@ CONNECT_GUIDE_TEXT = (
     "🔌 <b>Как подключить бота (Автоматизация чатов)</b>\n\n"
     "Автоматизация чатов работает <b>без Telegram Premium</b>:\n\n"
     "1️⃣ Нажми кнопку <b>«⚙️ Открыть настройки Telegram»</b> ниже.\n"
-    "2️⃣ Перейди в раздел <b>Telegram для бизнеса</b> (Telegram Business) → <b>Чат-боты</b> (Автоматизация чатов).\n"
+    "2️⃣ Перейди в раздел <b>Аккаунт → Автоматизация чатов</b>.\n"
     "3️⃣ Укажи юзернейм бота: <code>@SpookyHelperbot</code> (нажми, чтобы скопировать) и сохрани.\n"
     "4️⃣ Выдай права на чтение, отправку и удаление сообщений — бот сразу пришлёт подтверждение!"
 )
 
 
+def build_buy_ai_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="5 запросов — 5 ⭐️", callback_data="buy_ai_pack_5"),
+            InlineKeyboardButton(text="15 запросов — 15 ⭐️", callback_data="buy_ai_pack_15"),
+        ],
+        [
+            InlineKeyboardButton(text="30 запросов — 30 ⭐️", callback_data="buy_ai_pack_30"),
+            InlineKeyboardButton(text="50 запросов — 50 ⭐️", callback_data="buy_ai_pack_50"),
+        ],
+        [InlineKeyboardButton(text="✏️ Ввести своё количество", callback_data="buy_ai_custom")],
+        [InlineKeyboardButton(text="⬅️ Назад в тарифы", callback_data="open_tariffs")]
+    ])
+
+
 async def build_tariffs_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"⭐️ Купить 1 месяц — {SUB_PRICE_STARS} Stars", callback_data="buy_sub_stars")],
+        [InlineKeyboardButton(text=f"👑 Купить ВИП на 1 месяц — {SUB_PRICE_STARS} ⭐️", callback_data="buy_sub_stars")],
+        [InlineKeyboardButton(text="🤖 Купить запросы ИИ (5 ⭐️ = 5 шт.)", callback_data="open_buy_ai")],
         [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="open_tariffs")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
     ])
@@ -1241,22 +1293,28 @@ async def build_tariffs_text(owner_id: int) -> str:
     if st["mode"] == "admin":
         status_line = "👑 <b>Безлимитный доступ (Администратор)</b>"
     elif st["mode"] == "paid":
-        status_line = f"✅ <b>Активна платная подписка</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
+        status_line = f"✅ <b>Активна ВИП-подписка</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
     elif st["mode"] == "trial":
         status_line = f"🎁 <b>Активен пробный период (5 дней)</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
     else:
         status_line = "🔒 <b>Пробный период (5 дней) завершён</b>\nДля продолжения работы оплатите подписку."
 
     cfg = await get_user_settings(owner_id)
-    quota_str = "♾ Безлимит" if owner_id in ADMIN_IDS else f"<b>{cfg['ai_quota']} шт.</b>"
+    if owner_id in ADMIN_IDS:
+        quota_str = "♾ Безлимит"
+    else:
+        daily_left = max(0, DAILY_AI_LIMIT - cfg["ai_daily_used"])
+        quota_str = f"<b>{daily_left}/{DAILY_AI_LIMIT}</b> сегодня + <b>{cfg['ai_quota']}</b> доп."
+
     return (
-        f"💎 <b>Тарифы и доступ к боту</b>\n\n"
+        f"👑 <b>ВИП-тарифы и запросы ИИ</b>\n\n"
         f"{status_line}\n"
         f"🤖 Остаток ИИ-запросов: {quota_str}\n\n"
         f"📌 <b>Условия:</b>\n"
         f"• Новым пользователям даётся <b>5 дней бесплатного теста</b>.\n"
-        f"• После окончания теста подписка стоит <b>{SUB_PRICE_STARS} ⭐️ Telegram Stars за 30 дней</b>.\n"
-        f"• Оплата происходит в 1 клик внутри Telegram, доступ активируется мгновенно."
+        f"• Ежедневно начисляется <b>{DAILY_AI_LIMIT} бесплатных запросов ИИ</b>.\n"
+        f"• Дополнительные запросы ИИ: <b>5 ⭐️ за 5 запросов</b> (можно выбрать любое количество).\n"
+        f"• Полный доступ к боту на 30 дней — <b>{SUB_PRICE_STARS} ⭐️ Telegram Stars</b>."
     )
 
 
@@ -1310,20 +1368,99 @@ async def cmd_start(message: Message):
             parse_mode="HTML"
         )
     else:
-        st = await check_subscription_status(owner_id)
+        cfg = await get_user_settings(owner_id)
+        st = evaluate_subscription_from_cfg(owner_id, cfg)
         badge = (
             "👑 Безлимит" if st["mode"] == "admin"
             else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
             else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
             else "🔒 Тест истёк (20 ⭐️/мес)"
         )
-        await message.answer(
+        is_conn = cfg["is_connected"] or (owner_id in business_owners.values())
+        header = (
             f"👋 <b>Главное меню</b>\n"
-            f"Статус доступа: <b>{badge}</b>\n\n"
-            f"{CONNECT_GUIDE_TEXT}",
-            reply_markup=await build_main_menu_keyboard(owner_id),
+            f"Статус доступа: <b>{badge}</b>"
+        )
+        body = (
+            f"{header}\n\n✅ Аккаунт подключён. Выбери нужный раздел:"
+            if is_conn
+            else f"{header}\n\n{CONNECT_GUIDE_TEXT}"
+        )
+        await message.answer(
+            body,
+            reply_markup=await build_main_menu_keyboard(owner_id, is_connected=is_conn),
             parse_mode="HTML"
         )
+
+
+class UserBuyStates(StatesGroup):
+    waiting_ai_amount = State()
+
+
+@router.callback_query(F.data == "open_buy_ai")
+async def handle_open_buy_ai(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text(
+        "🤖 <b>Покупка запросов ИИ</b>\n\n"
+        "Тариф: <b>5 ⭐️ за 5 запросов</b> (1 ⭐️ = 1 запрос).\n"
+        "Выбери готовый пакет или введи своё количество:",
+        reply_markup=build_buy_ai_keyboard(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "buy_ai_custom")
+async def handle_buy_ai_custom(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(UserBuyStates.waiting_ai_amount)
+    await callback.message.edit_text(
+        "✏️ <b>Своё количество запросов ИИ</b>\n\n"
+        "Введи целое число запросов (минимум <b>5</b>, курс: <b>5 ⭐️ = 5 запросов</b>):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="open_buy_ai")]
+        ]),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@router.message(UserBuyStates.waiting_ai_amount)
+async def process_custom_ai_amount(message: Message, state: FSMContext):
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) < 5 or int(raw) > 10000:
+        await message.answer(
+            "❌ Введи целое число от <b>5</b> до <b>10000</b> (например: <code>10</code> или <code>25</code>):",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="open_buy_ai")]
+            ]),
+            parse_mode="HTML"
+        )
+        return
+    amount = int(raw)
+    await state.clear()
+    await bot.send_invoice(
+        chat_id=message.from_user.id,
+        title=f"Покупка {amount} ИИ-запросов",
+        description=f"Пакет из {amount} дополнительных запросов к нейросети в чатах (5 ⭐️ за 5 запросов).",
+        payload=f"ai_quota_{message.from_user.id}_{amount}",
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{amount} запросов ИИ", amount=amount)],
+    )
+
+
+@router.callback_query(F.data.startswith("buy_ai_pack_"))
+async def handle_buy_ai_pack(callback: CallbackQuery):
+    owner_id = callback.from_user.id
+    amount = int(callback.data.split("_")[-1])
+    await callback.answer()
+    await bot.send_invoice(
+        chat_id=owner_id,
+        title=f"Покупка {amount} ИИ-запросов",
+        description=f"Пакет из {amount} дополнительных запросов к нейросети в чатах (5 ⭐️ за 5 запросов).",
+        payload=f"ai_quota_{owner_id}_{amount}",
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{amount} запросов ИИ", amount=amount)],
+    )
 
 
 @router.callback_query(F.data == "buy_sub_stars")
@@ -1332,11 +1469,11 @@ async def handle_buy_sub_stars(callback: CallbackQuery):
     await callback.answer()
     await bot.send_invoice(
         chat_id=owner_id,
-        title="Подписка на Бизнес-Секретаря (30 дней)",
+        title="ВИП-подписка на Бизнес-Секретаря (30 дней)",
         description="Полный доступ ко всем командам, ИИ-автоответчику, слежке за удалёнными сообщениями, стикерам и мини-играм на 30 дней.",
         payload=f"sub_30d_{owner_id}",
         currency="XTR",
-        prices=[LabeledPrice(label="Подписка на 1 месяц", amount=SUB_PRICE_STARS)],
+        prices=[LabeledPrice(label="ВИП-подписка на 1 месяц", amount=SUB_PRICE_STARS)],
     )
 
 
@@ -1349,14 +1486,27 @@ async def handle_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 async def handle_successful_payment(message: Message):
     owner_id = message.from_user.id
     payload = message.successful_payment.invoice_payload or ""
+    cfg = await get_user_settings(owner_id)
+    is_conn = cfg["is_connected"] or (owner_id in business_owners.values())
     if payload.startswith("sub_30d_"):
         new_until = await grant_subscription_days(owner_id, 30)
         rem = format_time_left(new_until - time.time())
         await message.answer(
             f"🎉 <b>Оплата прошла успешно!</b>\n\n"
-            f"Подписка активирована на 30 дней (осталось: <b>{rem}</b>).\n"
+            f"ВИП-подписка активирована на 30 дней (осталось: <b>{rem}</b>).\n"
             f"Все функции бота в бизнес-чатах снова доступны!",
-            reply_markup=await build_main_menu_keyboard(owner_id),
+            reply_markup=await build_main_menu_keyboard(owner_id, is_connected=is_conn),
+            parse_mode="HTML"
+        )
+    elif payload.startswith("ai_quota_"):
+        parts = payload.split("_")
+        amount = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 5
+        new_total = await grant_ai_quota(owner_id, amount)
+        await message.answer(
+            f"🎉 <b>Оплата прошла успешно!</b>\n\n"
+            f"Начислено <b>{amount}</b> доп. запросов ИИ.\n"
+            f"Текущий запас доп. запросов: <b>{new_total} шт.</b>",
+            reply_markup=await build_main_menu_keyboard(owner_id, is_connected=is_conn),
             parse_mode="HTML"
         )
 
@@ -1572,18 +1722,27 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     data = callback.data
 
     if data == "open_main_menu":
-        st = await check_subscription_status(owner_id)
+        cfg = await get_user_settings(owner_id)
+        st = evaluate_subscription_from_cfg(owner_id, cfg)
         badge = (
             "👑 Безлимит" if st["mode"] == "admin"
             else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
             else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
             else "🔒 Тест истёк (20 ⭐️/мес)"
         )
-        await callback.message.edit_text(
+        is_conn = cfg["is_connected"] or (owner_id in business_owners.values())
+        header = (
             f"👋 <b>Главное меню</b>\n"
-            f"Статус доступа: <b>{badge}</b>\n\n"
-            f"{CONNECT_GUIDE_TEXT}",
-            reply_markup=await build_main_menu_keyboard(owner_id),
+            f"Статус доступа: <b>{badge}</b>"
+        )
+        body = (
+            f"{header}\n\n✅ Аккаунт подключён. Выбери нужный раздел:"
+            if is_conn
+            else f"{header}\n\n{CONNECT_GUIDE_TEXT}"
+        )
+        await callback.message.edit_text(
+            body,
+            reply_markup=await build_main_menu_keyboard(owner_id, is_connected=is_conn),
             parse_mode="HTML"
         )
         await callback.answer()
@@ -2191,23 +2350,30 @@ def safe_eval_calc(expr: str) -> str:
 @router.business_connection()
 async def on_business_connection(connection: BusinessConnection):
     owner_id = connection.user.id
+    if not getattr(connection, "is_enabled", True):
+        business_owners.pop(connection.id, None)
+        await update_user_setting(owner_id, "is_connected", 0)
+        await update_user_setting(owner_id, "last_conn_id", "")
+        logging.info(f"🔌 Бот отключён от аккаунта: {connection.user.full_name} (ID: {owner_id})")
+        return
+
     business_owners[connection.id] = owner_id
     last_owner_seen[owner_id] = time.time()
     cfg = await get_user_settings(owner_id)
-    st = evaluate_subscription_from_cfg(owner_id, cfg)
+
+    already_notified = cfg["is_connected"] and (cfg["last_conn_id"] == connection.id)
+    await update_user_setting(owner_id, "is_connected", 1)
+    await update_user_setting(owner_id, "last_conn_id", connection.id)
+
+    if already_notified:
+        return
+
     logging.info(f"✅ Бот подключен: {connection.user.full_name} (ID: {owner_id})")
     try:
-        sub_note = (
-            f"🎁 Активирован бесплатный тест на <b>5 дней</b> (осталось {format_time_left(st['remaining'])})."
-            if st["mode"] == "trial"
-            else f"✅ Активна подписка (осталось {format_time_left(st['remaining'])})."
-            if st["mode"] in ("paid", "admin")
-            else f"🔒 Пробный период истёк. Оформи подписку за <b>{SUB_PRICE_STARS} ⭐️/мес</b>."
-        )
         await bot.send_message(
             chat_id=owner_id,
-            text=f"✅ Бизнес-аккаунт подключён!\n{sub_note}\n\nВыбери действие в меню:",
-            reply_markup=await build_main_menu_keyboard(owner_id),
+            text="✅ <b>Бот подключён!</b>\n\nВыбери нужный раздел ниже:",
+            reply_markup=await build_main_menu_keyboard(owner_id, is_connected=True),
             parse_mode="HTML"
         )
     except Exception as e:
@@ -2225,6 +2391,10 @@ async def handle_business_message(message: Message, bot: Bot):
         return
 
     cfg = await get_user_settings(owner_id)
+    if not cfg["is_connected"]:
+        await update_user_setting(owner_id, "is_connected", 1)
+        await update_user_setting(owner_id, "last_conn_id", conn_id)
+        cfg["is_connected"] = True
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else None
     user_name = message.from_user.full_name if message.from_user else "Юзер"
@@ -2318,7 +2488,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 await send_business_reply(message, "❌ Напиши вопрос после команды: <code>.ai сколько цифр в числе пи?</code>", parse_mode="HTML")
                 return
             if not await consume_ai_quota(owner_id):
-                await send_business_reply(message, "⚠️ Лимит ИИ-запросов исчерпан. Пополни баланс у администратора.", parse_mode="HTML")
+                await send_business_reply(message, "⚠️ Дневной лимит (6 запросов) и доп. пакет исчерпаны. Докупить запросы можно в боте: /tariffs", parse_mode="HTML")
                 return
 
             wait_msg = await send_business_reply(message, "🧠 <i>Думаю над ответом •</i>", parse_mode="HTML")
@@ -2827,6 +2997,10 @@ async def handle_edited_business_message(message: Message, bot: Bot):
         return
 
     cfg = await get_user_settings(owner_id)
+    if not cfg["is_connected"]:
+        await update_user_setting(owner_id, "is_connected", 1)
+        await update_user_setting(owner_id, "last_conn_id", conn_id)
+        cfg["is_connected"] = True
     sub_status = evaluate_subscription_from_cfg(owner_id, cfg)
     if not sub_status["active"]:
         return
