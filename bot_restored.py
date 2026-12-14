@@ -42,6 +42,7 @@ if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не задан!")
 
 AI_API_KEY = (os.getenv("AI_API_KEY") or "").strip().strip('"').strip("'")
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip().strip('"').strip("'")
 
 
 def _sanitize_base_url(raw: str) -> str:
@@ -61,6 +62,16 @@ if AI_BASE_URL and not AI_BASE_URL.endswith("/v1") and "deepseek.com" in AI_BASE
     AI_BASE_URL = f"{AI_BASE_URL}/v1"
 
 AI_MODEL = (os.getenv("AI_MODEL") or "deepseek-chat").strip().strip('"').strip("'")
+
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+_env_groq_model = (os.getenv("GROQ_MODEL") or "").strip().strip('"').strip("'")
+GROQ_MODELS = [
+    m for m in [
+        _env_groq_model,
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+    ] if m
+]
 
 DATA_DIR = Path("/app/data") if Path("/app/data").exists() or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") else Path(".")
 try:
@@ -972,13 +983,8 @@ async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | N
 
 
 BLITZ_AI_SYSTEM_PROMPT = (
-    "Ты точный, лаконичный и живой помощник в чате. Отвечай строго по сути вопроса — 1–2 коротких предложения.\n"
-    "СТРОГИЕ ЗАПРЕТЫ:\n"
-    "- НИКОГДА не пиши код, скрипты (включая Roblox / Lua / Python / JS / C++ / HTML и любые другие), команды терминала и пошаговые листинги. "
-    "Если просят написать скрипт или код — вежливо откажи в 1 предложении без кода.\n"
-    "- Не расписывай длинные пошаговые решения, доказательства и полотна текста — дай суть в 1–2 предложения.\n"
-    "- Без вступлений («Конечно!», «Отличный вопрос!»), без списков и без markdown-звёздочек (** или *).\n"
-    "- Отвечай на русском языке."
+    "Отвечай кратко по сути (1–2 предложения на русском, без ** и *). "
+    "Никогда не пиши код и скрипты (включая Roblox/Lua/Python/JS) — при просьбе о коде коротко откажи."
 )
 
 
@@ -1024,11 +1030,12 @@ def _call_llmf_sync(messages: list[dict], max_tokens: int = 120) -> str | None:
     return None
 
 
-async def generate_llm_response(messages: list[dict], max_tokens: int = 160) -> str | None:
+async def generate_direct_ai_response(messages: list[dict], max_tokens: int = 200) -> str | None:
     if not AI_API_KEY or not AI_BASE_URL or not AI_MODEL:
-        logging.warning("ИИ не настроен: проверь AI_API_KEY, AI_BASE_URL и AI_MODEL.")
+        logging.warning("ИИ для .ai не настроен: проверь AI_API_KEY, AI_BASE_URL и AI_MODEL.")
         return None
 
+    capped_tokens = min(int(max_tokens), 200)
     url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
     headers = {
         "Authorization": f"Bearer {AI_API_KEY}",
@@ -1037,7 +1044,7 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 160) -> 
     payload = {
         "model": AI_MODEL,
         "messages": messages,
-        "max_tokens": max_tokens,
+        "max_tokens": capped_tokens,
         "temperature": 0.55,
     }
 
@@ -1059,6 +1066,47 @@ async def generate_llm_response(messages: list[dict], max_tokens: int = 160) -> 
                     return clean_ai_text(reply)
     except Exception as e:
         logging.warning(f"Ошибка запроса к AI API ({AI_MODEL} @ {url}): {e}")
+
+    return None
+
+
+async def generate_groq_autoreply_response(messages: list[dict], max_tokens: int = 160) -> str | None:
+    if not GROQ_API_KEY:
+        logging.warning("GROQ_API_KEY не задан для ИИ-автоответчика.")
+        return None
+
+    url = f"{GROQ_BASE_URL}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    timeout = aiohttp.ClientTimeout(total=45, connect=10, sock_read=35)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model_name in GROQ_MODELS:
+            payload = {
+                "model": model_name,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": 0.6,
+            }
+            try:
+                async with session.post(url, json=payload, headers=headers) as resp:
+                    if resp.status != 200:
+                        err_txt = await resp.text()
+                        logging.warning(f"Groq ({model_name}) вернул {resp.status}: {err_txt[:200]}")
+                        continue
+                    data = await resp.json()
+                    choices = data.get("choices") or []
+                    if not choices:
+                        continue
+                    msg_obj = choices[0].get("message") or {}
+                    reply = (msg_obj.get("content") or "").strip()
+                    if reply:
+                        return clean_ai_text(reply)
+            except Exception as e:
+                logging.warning(f"Ошибка запроса к Groq ({model_name}): {e}")
+                continue
 
     return None
 
@@ -1086,7 +1134,7 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
         hist[:] = hist[-10:]
 
     messages = [{"role": "system", "content": system_prompt}] + hist
-    reply = await generate_llm_response(messages, max_tokens=200)
+    reply = await generate_groq_autoreply_response(messages, max_tokens=160)
     if reply:
         hist.append({"role": "assistant", "content": reply})
         return reply
@@ -1101,7 +1149,7 @@ async def ask_ai_direct(question: str) -> str | None:
         {"role": "system", "content": BLITZ_AI_SYSTEM_PROMPT},
         {"role": "user", "content": question}
     ]
-    return await generate_llm_response(messages, max_tokens=150)
+    return await generate_direct_ai_response(messages, max_tokens=200)
 
 
 async def build_main_menu_keyboard(owner_id: int | None = None) -> InlineKeyboardMarkup:
@@ -1172,7 +1220,7 @@ def build_connect_guide_keyboard() -> InlineKeyboardMarkup:
 
 CONNECT_GUIDE_TEXT = (
     "🔌 <b>Как подключить бота (Автоматизация чатов)</b>\n\n"
-    "Для работы бота в личных сообщениях нужен <b>Telegram Premium</b>:\n\n"
+    "Автоматизация чатов работает <b>без Telegram Premium</b>:\n\n"
     "1️⃣ Нажми кнопку <b>«⚙️ Открыть настройки Telegram»</b> ниже.\n"
     "2️⃣ Перейди в раздел <b>Telegram для бизнеса</b> (Telegram Business) → <b>Чат-боты</b> (Автоматизация чатов).\n"
     "3️⃣ Укажи юзернейм бота: <code>@SpookyHelperbot</code> (нажми, чтобы скопировать) и сохрани.\n"
@@ -1216,10 +1264,16 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     cfg = await get_user_settings(owner_id)
     del_status = "🟢 ВКЛ" if cfg["notify_deleted"] else "🔴 ВЫКЛ"
     edit_status = "🟢 ВКЛ" if cfg["notify_edited"] else "🔴 ВЫКЛ"
+    ai_status = "🟢 ВКЛ" if cfg["ai_autoreply"] else "🔴 ВЫКЛ"
+    ai_ready = "" if GROQ_API_KEY else " (нужен GROQ_API_KEY)"
+    persona_title = PERSONAS[cfg["ai_persona"]]["title"]
 
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🗑 Уведомления об удалении: {del_status}", callback_data="cfg_toggle_deleted")],
         [InlineKeyboardButton(text=f"✏️ Уведомления об изменении: {edit_status}", callback_data="cfg_toggle_edited")],
+        [InlineKeyboardButton(text=f"🤖 ИИ-автоответчик (Groq): {ai_status}{ai_ready}", callback_data="cfg_toggle_ai")],
+        [InlineKeyboardButton(text=f"🎭 Характер автоответчика: {persona_title}", callback_data="cfg_cycle_persona")],
+        [InlineKeyboardButton(text=f"⏱ Задержка ИИ: {cfg['ai_idle_sec']} сек", callback_data="cfg_cycle_idle")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
     ])
 
@@ -1604,7 +1658,9 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         cfg = await get_user_settings(owner_id)
         p_title = PERSONAS[cfg["ai_persona"]]["title"]
         await callback.message.edit_text(
-            "⚙️ <b>Настройки уведомлений</b>\n\nВыбери параметр:",
+            f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
+            f"Характер ИИ: <b>{p_title}</b>\n"
+            f"Задержка ИИ: <b>{cfg['ai_idle_sec']} сек</b>",
             reply_markup=await build_settings_keyboard(owner_id),
             parse_mode="HTML"
         )
@@ -1617,8 +1673,8 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     elif data == "cfg_toggle_edited":
         await update_user_setting(owner_id, "notify_edited", 0 if cfg["notify_edited"] else 1)
     elif data == "cfg_toggle_ai":
-        if not AI_API_KEY and llmf is None and not cfg["ai_autoreply"]:
-            await callback.answer("⚠️ Задай AI_API_KEY или установи llmf!", show_alert=True)
+        if not GROQ_API_KEY and not cfg["ai_autoreply"]:
+            await callback.answer("⚠️ Задай GROQ_API_KEY в переменных окружения!", show_alert=True)
             return
         await update_user_setting(owner_id, "ai_autoreply", 0 if cfg["ai_autoreply"] else 1)
     elif data == "cfg_cycle_persona":
@@ -1634,7 +1690,9 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     updated = await get_user_settings(owner_id)
     p_title = PERSONAS[updated["ai_persona"]]["title"]
     await callback.message.edit_text(
-        "⚙️ <b>Настройки уведомлений</b>\n\nВыбери параметр:",
+        f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
+        f"Характер ИИ: <b>{p_title}</b>\n"
+        f"Задержка ИИ: <b>{updated['ai_idle_sec']} сек</b>",
         reply_markup=await build_settings_keyboard(owner_id),
         parse_mode="HTML"
     )
@@ -2295,7 +2353,25 @@ async def handle_business_message(message: Message, bot: Bot):
             return
 
         elif text_lower.startswith(".autoreply"):
-            await send_business_reply(message, "⏸ ИИ-автоответчик временно отключён. Доступна команда <code>.ai [вопрос]</code>.", parse_mode="HTML")
+            parts = text_lower.split(maxsplit=1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if arg in ("on", "вкл", "1"):
+                if not GROQ_API_KEY:
+                    await send_business_reply(message, "⚠️ Не задан <code>GROQ_API_KEY</code> для автоответчика.", parse_mode="HTML")
+                    return
+                await update_user_setting(owner_id, "ai_autoreply", 1)
+                await send_business_reply(message, "🤖 ИИ-автоответчик (Groq) в ЛС <b>включён</b>.", parse_mode="HTML")
+            elif arg in ("off", "выкл", "0"):
+                await update_user_setting(owner_id, "ai_autoreply", 0)
+                await send_business_reply(message, "🔴 ИИ-автоответчик в ЛС <b>выключен</b>.", parse_mode="HTML")
+            else:
+                st = "включён 🟢" if cfg["ai_autoreply"] else "выключен 🔴"
+                await send_business_reply(
+                    message,
+                    f"🤖 Статус ИИ-автоответчика (Groq): <b>{st}</b>\n"
+                    f"Управление: <code>.autoreply on</code> или <code>.autoreply off</code>",
+                    parse_mode="HTML"
+                )
             return
 
         elif text_lower.startswith(".prompt"):
@@ -2680,7 +2756,24 @@ async def handle_business_message(message: Message, bot: Bot):
             parse_mode="HTML"
         )
 
-    # ИИ-автоответчик временно отключён — ИИ используется только по команде .ai
+    if user_id != owner_id and text and cfg["ai_autoreply"] and GROQ_API_KEY:
+        idle_sec = max(0, int(cfg["ai_idle_sec"]))
+        if (owner_id, chat_id) not in last_owner_seen:
+            last_owner_seen[(owner_id, chat_id)] = now_ts
+        if owner_id not in last_owner_seen:
+            last_owner_seen[owner_id] = now_ts
+
+        idle_in_chat = now_ts - last_owner_seen[(owner_id, chat_id)]
+        since_last_ai = now_ts - last_ai_reply_ts.get((owner_id, chat_id), 0.0)
+
+        can_reply = (idle_sec == 0) or (idle_in_chat >= idle_sec and since_last_ai >= idle_sec)
+        if can_reply:
+            if await consume_ai_quota(owner_id):
+                last_ai_reply_ts[(owner_id, chat_id)] = now_ts
+                ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
+                if ai_reply:
+                    p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
+                    await send_business_reply(message, f"{p_icon} {ai_reply}")
 
 
 @router.callback_query(F.data.startswith("calc_"))
