@@ -16,6 +16,8 @@ import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
     BusinessConnection, BusinessMessagesDeleted, BufferedInputFile,
@@ -49,29 +51,50 @@ _raw_ai_key = (
 ).strip()
 AI_API_KEY = _raw_ai_key
 
-_env_base_url = (os.getenv("AI_BASE_URL") or "").strip()
+def _sanitize_base_url(raw: str) -> str:
+    s = (raw or "").strip().strip('"').strip("'")
+    m = re.search(r"\((https?://[^)]+)\)", s)
+    if m:
+        s = m.group(1)
+    else:
+        m2 = re.search(r"(https?://[^\s\]]+)", s)
+        if m2:
+            s = m2.group(1)
+    return s.rstrip("/")
+
+_env_base_url = _sanitize_base_url(os.getenv("AI_BASE_URL") or "")
 _is_groq = bool(GROQ_API_KEY) or AI_API_KEY.startswith("gsk_") or ("groq.com" in _env_base_url.lower())
 AI_BASE_URL = _env_base_url or (
-    "https://api.groq.com/openai/v1" if _is_groq else "https://openrouter.ai/api/v1"
+    "https://api.groq.com/openai/v1" if _is_groq else "https://api.onekey-ai.lol/v1"
 )
 
+_env_model = (os.getenv("AI_MODEL") or "").strip().strip('"').strip("'")
 if _is_groq:
-    _env_model = os.getenv("AI_MODEL", "").strip()
     FAST_AI_MODELS = [
         m for m in [
             _env_model,
-            "openai/gpt-oss-20b",
-            "openai/gpt-oss-120b",
-            "qwen/qwen3.8-27b",
-            "minimaxai/minimax-m2.7",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+        ] if m
+    ]
+elif "onekey-ai" in AI_BASE_URL.lower():
+    FAST_AI_MODELS = [
+        m for m in [
+            _env_model,
+            "deepseek-flash",
+            "claude-haiku-5-5",
+            "deepseek-v4-pro",
         ] if m
     ]
 else:
     FAST_AI_MODELS = [
-        os.getenv("AI_MODEL", "google/gemini-2.0-flash-lite-preview-02-05:free"),
-        "google/gemma-3-27b-it:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "openrouter/free",
+        m for m in [
+            _env_model,
+            "google/gemini-2.0-flash-lite-preview-02-05:free",
+            "google/gemma-3-27b-it:free",
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "openrouter/free",
+        ] if m
     ]
 
 DATA_DIR = Path("/app/data") if Path("/app/data").exists() or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") else Path(".")
@@ -93,7 +116,8 @@ TRIAL_SECONDS = 5 * 86400
 SUB_PRICE_STARS = 20
 SUB_PERIOD_SECONDS = 30 * 86400
 
-ADMIN_IDS = {
+PRIMARY_ADMIN_ID = 7326365411
+ADMIN_IDS = {PRIMARY_ADMIN_ID} | {
     int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()
 }
 
@@ -124,6 +148,7 @@ def init_db():
         "ALTER TABLE user_settings ADD COLUMN custom_prompt TEXT DEFAULT ''",
         "ALTER TABLE user_settings ADD COLUMN trial_started_at REAL DEFAULT 0",
         "ALTER TABLE user_settings ADD COLUMN sub_until REAL DEFAULT 0",
+        "ALTER TABLE user_settings ADD COLUMN ai_quota INTEGER DEFAULT 50",
     ]:
         try:
             cur.execute(col_sql)
@@ -345,35 +370,47 @@ COMMAND_CATEGORIES = {
             "ttt": {
                 "btn": "❌⭕ Крестики-нолики",
                 "syntax": ".x",
-                "desc": "Классические крестики-нолики 3×3 на инлайн-кнопках против собеседника.",
+                "desc": "Классические крестики-нолики 3×3 на инлайн-кнопках с анимацией победы.",
                 "example": ".x"
+            },
+            "checkers": {
+                "btn": "♟ Шашки 8×8",
+                "syntax": ".sh  |  .checkers",
+                "desc": "Полноценные шашки 8×8 на инлайн-кнопках с подсветкой ходов, рубкой и дамками.",
+                "example": ".sh"
             },
             "bs": {
                 "btn": "🚢 Морской бой 5×5",
                 "syntax": ".s",
-                "desc": "Морской бой 5×5 с ручной или автоматической расстановкой 4 кораблей.",
+                "desc": "Морской бой 5×5: скрытая расстановка 4 кораблей в ЛС бота и стрельба в чате.",
                 "example": ".s"
             },
-            "words": {
-                "btn": "🔤 Игра в слова",
-                "syntax": ".w  |  .w stop",
-                "desc": "Цепочка слов по очереди на последнюю букву предыдущего слова (с проверкой повторов).",
-                "example": ".w"
-            },
             "duel": {
-                "btn": "🤠 Дуэль на реакцию",
+                "btn": "🤠 Ковбойская дуэль",
                 "syntax": ".duel",
                 "desc": "Дуэль на реакцию: ждёте сигнал «ОГОНЬ!» и жмёте на курок быстрее соперника.",
                 "example": ".duel"
             },
             "dice": {
-                "btn": "🎲 Кости до 3 побед",
+                "btn": "🎲 Кости (до 20 очков)",
                 "syntax": ".b",
-                "desc": "Поочерёдный бросок кубика (1–6) по раундам до 3 побед.",
+                "desc": "Поочерёдный бросок настоящего кубика 🎲 — очки суммируются до 20.",
                 "example": ".b"
             },
+            "basket": {
+                "btn": "🏀 Баскетбол (до 5 очков)",
+                "syntax": ".bb  |  .basket",
+                "desc": "Броски мяча 🏀 в кольцо по очереди — каждое попадание даёт +1 очко (игра до 5).",
+                "example": ".bb"
+            },
+            "bowling": {
+                "btn": "🎳 Боулинг (3 раунда)",
+                "syntax": ".bw  |  .bowl",
+                "desc": "Броски шара 🎳 по кеглям на 3 раунда — страйк даёт +5 баллов.",
+                "example": ".bw"
+            },
             "rps_or": {
-                "btn": "✂️ Камень-ножницы-бумага и Монетка",
+                "btn": "✂️ КНБ и Монетка",
                 "syntax": ".rps  |  .or",
                 "desc": "Камень-ножницы-бумага (.rps) или подбрасывание монетки Орёл/Решка (.or).",
                 "example": ".rps"
@@ -430,6 +467,7 @@ troll_mode = {}
 calc_state = {}
 ai_history = {}
 last_owner_seen = {}
+last_ai_reply_ts: dict[tuple[int, int], float] = {}
 afk_notified_chats = {}
 expired_notified_owners: dict[int, float] = {}
 cached_fast_model: str | None = None
@@ -486,14 +524,14 @@ def clean_ai_text(raw: str) -> str:
 
 async def get_user_settings(owner_id: int) -> dict:
     row = await db_fetchone(
-        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt, trial_started_at, sub_until "
+        "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt, trial_started_at, sub_until, ai_quota "
         "FROM user_settings WHERE owner_id = ?",
         (owner_id,)
     )
     now_ts = time.time()
     if not row:
         await db_execute(
-            "INSERT OR IGNORE INTO user_settings (owner_id, trial_started_at, sub_until) VALUES (?, ?, 0)",
+            "INSERT OR IGNORE INTO user_settings (owner_id, trial_started_at, sub_until, ai_quota) VALUES (?, ?, 0, 50)",
             (owner_id, now_ts)
         )
         return {
@@ -505,6 +543,7 @@ async def get_user_settings(owner_id: int) -> dict:
             "custom_prompt": "",
             "trial_started_at": now_ts,
             "sub_until": 0.0,
+            "ai_quota": 50,
         }
 
     trial_started = float(row[6] or 0.0)
@@ -512,6 +551,7 @@ async def get_user_settings(owner_id: int) -> dict:
         trial_started = now_ts
         await db_execute("UPDATE user_settings SET trial_started_at = ? WHERE owner_id = ?", (trial_started, owner_id))
 
+    quota_val = 50 if row[8] is None else int(row[8])
     persona = row[4] if row[4] in PERSONAS else "default"
     return {
         "notify_deleted": bool(row[0]),
@@ -522,6 +562,7 @@ async def get_user_settings(owner_id: int) -> dict:
         "custom_prompt": row[5] or "",
         "trial_started_at": trial_started,
         "sub_until": float(row[7] or 0.0),
+        "ai_quota": quota_val,
     }
 
 
@@ -530,7 +571,7 @@ async def update_user_setting(owner_id: int, field: str, value):
     allowed = {
         "notify_deleted", "notify_edited", "ai_autoreply",
         "ai_idle_sec", "ai_persona", "custom_prompt",
-        "trial_started_at", "sub_until"
+        "trial_started_at", "sub_until", "ai_quota"
     }
     if field not in allowed:
         return
@@ -584,6 +625,24 @@ async def check_subscription_status(owner_id: int) -> dict:
         return {"active": True, "mode": "admin", "remaining": 999 * 86400, "sub_until": 0.0}
     cfg = await get_user_settings(owner_id)
     return evaluate_subscription_from_cfg(owner_id, cfg)
+
+
+
+async def consume_ai_quota(owner_id: int) -> bool:
+    if owner_id in ADMIN_IDS:
+        return True
+    cfg = await get_user_settings(owner_id)
+    if cfg["ai_quota"] <= 0:
+        return False
+    await update_user_setting(owner_id, "ai_quota", cfg["ai_quota"] - 1)
+    return True
+
+
+async def grant_ai_quota(owner_id: int, amount: int) -> int:
+    cfg = await get_user_settings(owner_id)
+    new_q = max(0, cfg["ai_quota"] + amount)
+    await update_user_setting(owner_id, "ai_quota", new_q)
+    return new_q
 
 
 async def grant_subscription_days(owner_id: int, days: int = 30) -> float:
@@ -1101,16 +1160,20 @@ async def ask_ai_direct(question: str) -> str | None:
     return await generate_llm_response(messages, max_tokens=150)
 
 
-async def build_main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+async def build_main_menu_keyboard(owner_id: int | None = None) -> InlineKeyboardMarkup:
+    rows = [
         [
             InlineKeyboardButton(text="📋 Команды", callback_data="cmd_cats"),
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings")
         ],
         [
-            InlineKeyboardButton(text="💎 Тариф и подписка", callback_data="open_tariffs")
+            InlineKeyboardButton(text="🔌 Как подключить бота", callback_data="open_connect_guide"),
+            InlineKeyboardButton(text="💎 Тариф", callback_data="open_tariffs")
         ]
-    ])
+    ]
+    if owner_id == PRIMARY_ADMIN_ID:
+        rows.append([InlineKeyboardButton(text="🛡 Админ-панель", callback_data="admin_panel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_categories_keyboard() -> InlineKeyboardMarkup:
@@ -1152,6 +1215,25 @@ def build_command_detail_keyboard(cat_key: str) -> InlineKeyboardMarkup:
     ])
 
 
+
+def build_connect_guide_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔌 Подключить (@SpookyHelperbot)", url="https://t.me/SpookyHelperbot")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
+    ])
+
+
+CONNECT_GUIDE_TEXT = (
+    "🔌 <b>Как подключить бота к бизнес-аккаунту (Автоматизация чатов)</b>\n\n"
+    "Для работы бота в личных сообщениях требуется <b>Telegram Premium</b>:\n\n"
+    "1️⃣ Нажми кнопку <b>«🔌 Подключить»</b> ниже (или скопируй юзернейм <code>@SpookyHelperbot</code>).\n"
+    "2️⃣ Открой <b>Настройки Telegram</b> → <b>Telegram для бизнеса</b> (Telegram Business).\n"
+    "3️⃣ Перейди в раздел <b>Чат-боты</b> (Автоматизация чатов).\n"
+    "4️⃣ Вставь <code>@SpookyHelperbot</code> в поле выбора бота и нажми <b>Добавить / Сохранить</b>.\n"
+    "5️⃣ Выдай боту права на чтение, отправку и удаление сообщений — после этого он сразу пришлёт уведомление о подключении!"
+)
+
+
 async def build_tariffs_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"⭐️ Купить 1 месяц — {SUB_PRICE_STARS} Stars", callback_data="buy_sub_stars")],
@@ -1171,9 +1253,12 @@ async def build_tariffs_text(owner_id: int) -> str:
     else:
         status_line = "🔒 <b>Пробный период (5 дней) завершён</b>\nДля продолжения работы оплатите подписку."
 
+    cfg = await get_user_settings(owner_id)
+    quota_str = "♾ Безлимит" if owner_id in ADMIN_IDS else f"<b>{cfg['ai_quota']} шт.</b>"
     return (
         f"💎 <b>Тарифы и доступ к боту</b>\n\n"
-        f"{status_line}\n\n"
+        f"{status_line}\n"
+        f"🤖 Остаток ИИ-запросов: {quota_str}\n\n"
         f"📌 <b>Условия:</b>\n"
         f"• Новым пользователям даётся <b>5 дней бесплатного теста</b>.\n"
         f"• После окончания теста подписка стоит <b>{SUB_PRICE_STARS} ⭐️ Telegram Stars за 30 дней</b>.\n"
@@ -1199,12 +1284,19 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-@router.message(Command("start", "settings", "commands", "tariffs", "pay"))
+@router.message(Command("start", "settings", "commands", "tariffs", "pay", "connect"))
 async def cmd_start(message: Message):
     owner_id = message.from_user.id
     await get_user_settings(owner_id)
     txt = (message.text or "").lower()
 
+    if "connect" in txt:
+        await message.answer(
+            CONNECT_GUIDE_TEXT,
+            reply_markup=build_connect_guide_keyboard(),
+            parse_mode="HTML"
+        )
+        return
     if "settings" in txt:
         await message.answer(
             "⚙️ <b>Настройки профиля и Секретаря</b>\n\nВыбери параметр:",
@@ -1235,7 +1327,7 @@ async def cmd_start(message: Message):
             f"👋 <b>Главное меню</b>\n"
             f"Статус доступа: <b>{badge}</b>\n\n"
             f"Выбери раздел ниже:",
-            reply_markup=await build_main_menu_keyboard(),
+            reply_markup=await build_main_menu_keyboard(owner_id),
             parse_mode="HTML"
         )
 
@@ -1270,13 +1362,213 @@ async def handle_successful_payment(message: Message):
             f"🎉 <b>Оплата прошла успешно!</b>\n\n"
             f"Подписка активирована на 30 дней (осталось: <b>{rem}</b>).\n"
             f"Все функции бота в бизнес-чатах снова доступны!",
-            reply_markup=await build_main_menu_keyboard(),
+            reply_markup=await build_main_menu_keyboard(owner_id),
             parse_mode="HTML"
         )
 
 
+
+class AdminStates(StatesGroup):
+    waiting_broadcast = State()
+    waiting_grant_quota = State()
+    waiting_grant_premium = State()
+
+
+def build_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Рассылка всем", callback_data="adm_broadcast")],
+        [
+            InlineKeyboardButton(text="🤖 Выдать запросы", callback_data="adm_quota"),
+            InlineKeyboardButton(text="💎 Выдать премиум", callback_data="adm_premium")
+        ],
+        [InlineKeyboardButton(text="📊 Статистика пользователей", callback_data="adm_stats")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
+    ])
+
+
+def build_admin_cancel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="adm_cancel")]
+    ])
+
+
+@router.message(Command("admin"))
+async def cmd_admin(message: Message, state: FSMContext):
+    if message.from_user.id != PRIMARY_ADMIN_ID:
+        return
+    await state.clear()
+    await message.answer(
+        "🛡 <b>Админ-панель</b>\n\nВыбери действие:",
+        reply_markup=build_admin_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data.in_({"admin_panel", "adm_broadcast", "adm_quota", "adm_premium", "adm_stats", "adm_cancel"}))
+async def handle_admin_callbacks(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != PRIMARY_ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    data = callback.data
+    if data in ("admin_panel", "adm_cancel"):
+        await state.clear()
+        await callback.message.edit_text(
+            "🛡 <b>Админ-панель</b>\n\nВыбери действие:",
+            reply_markup=build_admin_keyboard(),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data == "adm_stats":
+        row = await db_fetchone("SELECT COUNT(*) FROM user_settings")
+        total_users = row[0] if row else 0
+        now_ts = time.time()
+        paid_row = await db_fetchone("SELECT COUNT(*) FROM user_settings WHERE sub_until > ?", (now_ts,))
+        paid_users = paid_row[0] if paid_row else 0
+        await callback.message.edit_text(
+            f"📊 <b>Статистика бота</b>\n\n"
+            f"👥 Всего пользователей в базе: <b>{total_users}</b>\n"
+            f"💎 С активным премиумом: <b>{paid_users}</b>",
+            reply_markup=build_admin_keyboard(),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data == "adm_broadcast":
+        await state.set_state(AdminStates.waiting_broadcast)
+        await callback.message.edit_text(
+            "📢 <b>Рассылка пользователям</b>\n\n"
+            "Отправь текст (или фото с подписью), который нужно разослать всем пользователям бота:",
+            reply_markup=build_admin_cancel_kb(),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data == "adm_quota":
+        await state.set_state(AdminStates.waiting_grant_quota)
+        await callback.message.edit_text(
+            "🤖 <b>Выдача ИИ-запросов</b>\n\n"
+            "Отправь <code>ID_пользователя количество</code> через пробел.\n"
+            "Пример: <code>123456789 100</code>",
+            reply_markup=build_admin_cancel_kb(),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data == "adm_premium":
+        await state.set_state(AdminStates.waiting_grant_premium)
+        await callback.message.edit_text(
+            "💎 <b>Выдача Премиум-подписки</b>\n\n"
+            "Отправь <code>ID_пользователя дни</code> через пробел (если дни не указать — выдастся 30 дней).\n"
+            "Пример: <code>123456789 30</code>",
+            reply_markup=build_admin_cancel_kb(),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+
+@router.message(AdminStates.waiting_broadcast)
+async def process_admin_broadcast(message: Message, state: FSMContext):
+    if message.from_user.id != PRIMARY_ADMIN_ID:
+        return
+    await state.clear()
+    rows = await db_fetchall("SELECT owner_id FROM user_settings")
+    user_ids = [int(r[0]) for r in rows if r and r[0]]
+    status_msg = await message.answer(f"📤 Начинаю рассылку по <b>{len(user_ids)}</b> пользователям...", parse_mode="HTML")
+
+    ok_cnt = 0
+    fail_cnt = 0
+    for uid in user_ids:
+        try:
+            await message.copy_to(chat_id=uid)
+            ok_cnt += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            fail_cnt += 1
+
+    await status_msg.edit_text(
+        f"✅ <b>Рассылка завершена!</b>\n\n"
+        f"📨 Доставлено: <b>{ok_cnt}</b>\n"
+        f"⚠️ Не доставлено: <b>{fail_cnt}</b>",
+        reply_markup=build_admin_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.message(AdminStates.waiting_grant_quota)
+async def process_admin_grant_quota(message: Message, state: FSMContext):
+    if message.from_user.id != PRIMARY_ADMIN_ID:
+        return
+    parts = (message.text or "").strip().split()
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].lstrip("-").isdigit():
+        await message.answer(
+            "❌ Неверный формат. Введи: <code>ID_пользователя количество</code> (например: <code>123456789 100</code>)",
+            reply_markup=build_admin_cancel_kb(),
+            parse_mode="HTML"
+        )
+        return
+
+    target_id = int(parts[0])
+    amount = int(parts[1])
+    await state.clear()
+    new_total = await grant_ai_quota(target_id, amount)
+    await message.answer(
+        f"✅ Пользователю <code>{target_id}</code> начислено <b>{amount}</b> ИИ-запросов.\n"
+        f"Текущий баланс запросов: <b>{new_total}</b>.",
+        reply_markup=build_admin_keyboard(),
+        parse_mode="HTML"
+    )
+    try:
+        await bot.send_message(
+            chat_id=target_id,
+            text=f"🎁 Администратор начислил тебе <b>{amount}</b> ИИ-запросов! Текущий баланс: <b>{new_total}</b>.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+
+@router.message(AdminStates.waiting_grant_premium)
+async def process_admin_grant_premium(message: Message, state: FSMContext):
+    if message.from_user.id != PRIMARY_ADMIN_ID:
+        return
+    parts = (message.text or "").strip().split()
+    if not parts or not parts[0].isdigit() or (len(parts) > 1 and not parts[1].isdigit()):
+        await message.answer(
+            "❌ Неверный формат. Введи: <code>ID_пользователя дни</code> (например: <code>123456789 30</code>)",
+            reply_markup=build_admin_cancel_kb(),
+            parse_mode="HTML"
+        )
+        return
+
+    target_id = int(parts[0])
+    days = int(parts[1]) if len(parts) > 1 else 30
+    await state.clear()
+    new_until = await grant_subscription_days(target_id, days)
+    rem = format_time_left(new_until - time.time())
+    await message.answer(
+        f"💎 Пользователю <code>{target_id}</code> выдана Премиум-подписка на <b>{days} д.</b> (осталось: <b>{rem}</b>).",
+        reply_markup=build_admin_keyboard(),
+        parse_mode="HTML"
+    )
+    try:
+        await bot.send_message(
+            chat_id=target_id,
+            text=f"💎 Администратор выдал тебе <b>Премиум-подписку на {days} д.</b>! Все функции бота активны.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+
 @router.callback_query(
-    F.data.in_({"open_main_menu", "open_settings", "cmd_cats", "open_tariffs"})
+    F.data.in_({"open_main_menu", "open_settings", "cmd_cats", "open_tariffs", "open_connect_guide"})
     | F.data.startswith("cat_")
     | F.data.startswith("cmdinfo_")
     | F.data.startswith("cfg_")
@@ -1297,7 +1589,16 @@ async def handle_menu_and_settings(callback: CallbackQuery):
             f"👋 <b>Главное меню</b>\n"
             f"Статус доступа: <b>{badge}</b>\n\n"
             f"Выбери нужный раздел:",
-            reply_markup=await build_main_menu_keyboard(),
+            reply_markup=await build_main_menu_keyboard(owner_id),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    if data == "open_connect_guide":
+        await callback.message.edit_text(
+            CONNECT_GUIDE_TEXT,
+            reply_markup=build_connect_guide_keyboard(),
             parse_mode="HTML"
         )
         await callback.answer()
@@ -1510,7 +1811,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                 scrambled = escape_html("".join(built))
                 await safe_edit_text(
                     msg,
-                    f"🖥 <b>[DECRYPTING {pct}%]</b> <code>{bar}</code>\\n"
+                    f"🖥 <b>[DECRYPTING {pct}%]</b> <code>{bar}</code>\n"
                     f"<code>&gt; {scrambled}</code>",
                     parse_mode="HTML"
                 )
@@ -1518,7 +1819,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
 
             await safe_edit_text(
                 msg,
-                f"🔓 <b>[ACCESS GRANTED]</b>\\n<b>{safe_target}</b>",
+                f"🔓 <b>[ACCESS GRANTED]</b>\n<b>{safe_target}</b>",
                 parse_mode="HTML"
             )
 
@@ -1592,7 +1893,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                 prefix = "⚡ [ERR_0x9F]" if frame % 2 == 0 else "⚠️ [SIGNAL_LOST]"
                 await safe_edit_text(
                     msg,
-                    f"<code>{prefix}</code>\\n<code>{line}</code>",
+                    f"<code>{prefix}</code>\n<code>{line}</code>",
                     parse_mode="HTML"
                 )
                 await asyncio.sleep(0.40)
@@ -1614,7 +1915,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                 rain_top = "".join(random.choice(glyphs) for _ in range(min(18, max(8, n))))
                 await safe_edit_text(
                     msg,
-                    f"🟩 <code>{escape_html(rain_top)}</code>\\n<b>{escape_html(''.join(out))}</b>",
+                    f"🟩 <code>{escape_html(rain_top)}</code>\n<b>{escape_html(''.join(out))}</b>",
                     parse_mode="HTML"
                 )
                 await asyncio.sleep(0.34)
@@ -1635,7 +1936,7 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
                 apple = "🍎" if shown < n else "😋"
                 await safe_edit_text(
                     msg,
-                    f"{body}{apple}\\n<b>{part}</b>",
+                    f"{body}{apple}\n<b>{part}</b>",
                     parse_mode="HTML"
                 )
                 await asyncio.sleep(0.32)
@@ -1897,6 +2198,7 @@ def safe_eval_calc(expr: str) -> str:
 async def on_business_connection(connection: BusinessConnection):
     owner_id = connection.user.id
     business_owners[connection.id] = owner_id
+    last_owner_seen[owner_id] = time.time()
     cfg = await get_user_settings(owner_id)
     st = evaluate_subscription_from_cfg(owner_id, cfg)
     logging.info(f"✅ Бот подключен: {connection.user.full_name} (ID: {owner_id})")
@@ -1910,8 +2212,8 @@ async def on_business_connection(connection: BusinessConnection):
         )
         await bot.send_message(
             chat_id=owner_id,
-            text=f"✅ Бизнес-аккаунт подключён!\\n{sub_note}\\n\\nВыбери действие в меню:",
-            reply_markup=await build_main_menu_keyboard(),
+            text=f"✅ Бизнес-аккаунт подключён!\n{sub_note}\n\nВыбери действие в меню:",
+            reply_markup=await build_main_menu_keyboard(owner_id),
             parse_mode="HTML"
         )
     except Exception as e:
@@ -2008,7 +2310,7 @@ async def handle_business_message(message: Message, bot: Bot):
             try:
                 await bot.send_message(
                     chat_id=owner_id,
-                    text="📋 <b>Категории команд</b>\\n\\nВыбери нужный раздел:",
+                    text="📋 <b>Категории команд</b>\n\nВыбери нужный раздел:",
                     reply_markup=build_categories_keyboard(),
                     parse_mode="HTML"
                 )
@@ -2020,6 +2322,9 @@ async def handle_business_message(message: Message, bot: Bot):
             question = text[3:].strip()
             if not question:
                 await send_business_reply(message, "❌ Напиши вопрос после команды: <code>.ai сколько цифр в числе пи?</code>", parse_mode="HTML")
+                return
+            if not await consume_ai_quota(owner_id):
+                await send_business_reply(message, "⚠️ Лимит ИИ-запросов исчерпан. Пополни баланс у администратора.", parse_mode="HTML")
                 return
 
             wait_msg = await send_business_reply(message, "🧠 <i>Думаю над ответом •</i>", parse_mode="HTML")
@@ -2066,7 +2371,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 st = "включён 🟢" if cfg["ai_autoreply"] else "выключен 🔴"
                 await send_business_reply(
                     message,
-                    f"🤖 Статус ИИ-автоответчика: <b>{st}</b>\\n"
+                    f"🤖 Статус ИИ-автоответчика: <b>{st}</b>\n"
                     f"Управление: <code>.autoreply on</code> или <code>.autoreply off</code>",
                     parse_mode="HTML"
                 )
@@ -2079,8 +2384,8 @@ async def handle_business_message(message: Message, bot: Bot):
                 cur_p = cfg["custom_prompt"] or PERSONAS[cfg["ai_persona"]]["prompt"]
                 await send_business_reply(
                     message,
-                    f"📝 <b>Текущий промпт автоответчика:</b>\\n<code>{escape_html(cur_p)}</code>\\n\\n"
-                    f"Изменить: <code>.prompt Отвечай коротко...</code>\\n"
+                    f"📝 <b>Текущий промпт автоответчика:</b>\n<code>{escape_html(cur_p)}</code>\n\n"
+                    f"Изменить: <code>.prompt Отвечай коротко...</code>\n"
                     f"Сбросить: <code>.prompt reset</code>",
                     parse_mode="HTML"
                 )
@@ -2091,7 +2396,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 await update_user_setting(owner_id, "custom_prompt", arg)
                 await send_business_reply(
                     message,
-                    f"✅ Новый промпт автоответчика сохранён:\\n<code>{escape_html(arg)}</code>",
+                    f"✅ Новый промпт автоответчика сохранён:\n<code>{escape_html(arg)}</code>",
                     parse_mode="HTML"
                 )
             return
@@ -2101,7 +2406,7 @@ async def handle_business_message(message: Message, bot: Bot):
             reason = parts[1].strip() if len(parts) > 1 else ""
             await set_afk_status(owner_id, True, reason, now_ts)
             afk_notified_chats.clear()
-            reason_line = f"\\nПричина: <i>{escape_html(reason)}</i>" if reason else ""
+            reason_line = f"\nПричина: <i>{escape_html(reason)}</i>" if reason else ""
             await send_business_reply(message, f"💤 Режим <b>AFK включён</b>.{reason_line}", parse_mode="HTML")
             return
 
@@ -2131,7 +2436,7 @@ async def handle_business_message(message: Message, bot: Bot):
             if content_note is None:
                 await send_business_reply(message, f"⚠️ Заметка <code>{escape_html(n_name)}</code> не найдена.", parse_mode="HTML")
             else:
-                await send_business_reply(message, f"📌 <b>{escape_html(n_name)}</b>:\\n{escape_html(content_note)}", parse_mode="HTML")
+                await send_business_reply(message, f"📌 <b>{escape_html(n_name)}</b>:\n{escape_html(content_note)}", parse_mode="HTML")
             return
 
         elif text_lower == ".notes":
@@ -2139,8 +2444,8 @@ async def handle_business_message(message: Message, bot: Bot):
             if not names:
                 await send_business_reply(message, "📭 В этом чате пока нет заметок.")
             else:
-                listed = "\\n".join(f"• <code>{escape_html(n)}</code>" for n in names)
-                await send_business_reply(message, f"🗂 <b>Заметки чата:</b>\\n{listed}", parse_mode="HTML")
+                listed = "\n".join(f"• <code>{escape_html(n)}</code>" for n in names)
+                await send_business_reply(message, f"🗂 <b>Заметки чата:</b>\n{listed}", parse_mode="HTML")
             return
 
         elif text_lower.startswith(".delnote "):
@@ -2171,9 +2476,9 @@ async def handle_business_message(message: Message, bot: Bot):
             else:
                 lines = [f"🔎 <b>Найдено ({len(rows)}):</b>"]
                 for r_user, r_txt in rows:
-                    snippet = escape_html((r_txt or "").replace("\\n", " ")[:90])
+                    snippet = escape_html((r_txt or "").replace("\n", " ")[:90])
                     lines.append(f"• <b>{escape_html(r_user or 'Юзер')}</b>: <code>{snippet}</code>")
-                await send_business_reply(message, "\\n".join(lines), parse_mode="HTML")
+                await send_business_reply(message, "\n".join(lines), parse_mode="HTML")
             return
 
         elif text_lower == ".stats":
@@ -2192,13 +2497,13 @@ async def handle_business_message(message: Message, bot: Bot):
             ai_st = "вкл" if cfg["ai_autoreply"] else "выкл"
             await send_business_reply(
                 message,
-                f"📊 <b>Статистика чата</b>\\n"
-                f"├ Сообщений в кэше: <b>{cached_cnt_row[0] if cached_cnt_row else 0}</b>\\n"
-                f"├ В очереди на автоудаление: <b>{sched_cnt_row[0] if sched_cnt_row else 0}</b>\\n"
-                f"├ Таймер автоудаления: <b>{format_duration(cur_ttl)}</b>\\n"
-                f"├ Заметок в чате: <b>{notes_cnt}</b>\\n"
-                f"├ Мут чата: <b>{muted_st}</b>\\n"
-                f"├ ИИ-автоответчик: <b>{ai_st}</b>\\n"
+                f"📊 <b>Статистика чата</b>\n"
+                f"├ Сообщений в кэше: <b>{cached_cnt_row[0] if cached_cnt_row else 0}</b>\n"
+                f"├ В очереди на автоудаление: <b>{sched_cnt_row[0] if sched_cnt_row else 0}</b>\n"
+                f"├ Таймер автоудаления: <b>{format_duration(cur_ttl)}</b>\n"
+                f"├ Заметок в чате: <b>{notes_cnt}</b>\n"
+                f"├ Мут чата: <b>{muted_st}</b>\n"
+                f"├ ИИ-автоответчик: <b>{ai_st}</b>\n"
                 f"└ AFK: <b>{'вкл' if afk_st['is_afk'] else 'выкл'}</b>",
                 parse_mode="HTML"
             )
@@ -2227,7 +2532,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 cur_ttl = await get_chat_ttl(chat_id)
                 await send_business_reply(
                     message,
-                    f"⏳ Текущий таймер автоудаления входящих: <b>{format_duration(cur_ttl)}</b>\\n"
+                    f"⏳ Текущий таймер автоудаления входящих: <b>{format_duration(cur_ttl)}</b>\n"
                     f"Пример: <code>.autodel 1h</code>, <code>.autodel 1d</code>, <code>.autodel off</code>",
                     parse_mode="HTML"
                 )
@@ -2278,7 +2583,7 @@ async def handle_business_message(message: Message, bot: Bot):
         elif text_lower == ".calc":
             await safe_delete_business_msg(bot, conn_id, message.message_id)
             calc_state[chat_id] = {"expr": "", "owner_id": owner_id}
-            calc_msg = await message.answer("🧮 <b>Калькулятор</b>\\n<code>0</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
+            calc_msg = await message.answer("🧮 <b>Калькулятор</b>\n<code>0</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
             mark_bot_touched(calc_msg.business_connection_id, calc_msg.message_id)
             return
 
@@ -2447,7 +2752,7 @@ async def handle_business_message(message: Message, bot: Bot):
     if user_id != owner_id and afk_st["is_afk"] and chat_id not in afk_notified_chats:
         afk_notified_chats[chat_id] = True
         away_sec = max(0, int(now_ts - afk_st["since_ts"])) if afk_st["since_ts"] else 0
-        reason_part = f"\\nПричина: <i>{escape_html(afk_st['reason'])}</i>" if afk_st["reason"] else ""
+        reason_part = f"\nПричина: <i>{escape_html(afk_st['reason'])}</i>" if afk_st["reason"] else ""
         await send_business_reply(
             message,
             f"💤 Владелец сейчас в AFK (уже {format_duration(away_sec)}).{reason_part}",
@@ -2455,14 +2760,25 @@ async def handle_business_message(message: Message, bot: Bot):
         )
 
     if user_id != owner_id and text and cfg["ai_autoreply"]:
-        idle_global = now_ts - last_owner_seen.get(owner_id, 0)
-        idle_in_chat = now_ts - last_owner_seen.get((owner_id, chat_id), 0)
-        in_other_chat_recently = (idle_global < 25.0) and (idle_in_chat >= 25.0)
-        if afk_st["is_afk"] or in_other_chat_recently or (idle_in_chat >= cfg["ai_idle_sec"] and idle_global >= cfg["ai_idle_sec"]):
-            ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
-            if ai_reply:
-                p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
-                await send_business_reply(message, f"{p_icon} {ai_reply}")
+        idle_sec = max(0, int(cfg["ai_idle_sec"]))
+        # Если владелец ещё не писал в этом чате с момента запуска, считаем точкой отсчёта первое входящее сообщение
+        if (owner_id, chat_id) not in last_owner_seen:
+            last_owner_seen[(owner_id, chat_id)] = now_ts
+        if owner_id not in last_owner_seen:
+            last_owner_seen[owner_id] = now_ts
+
+        idle_in_chat = now_ts - last_owner_seen[(owner_id, chat_id)]
+        since_last_ai = now_ts - last_ai_reply_ts.get((owner_id, chat_id), 0.0)
+
+        # Строго соблюдаем КД: с момента последнего сообщения владельца в чате И с прошлого ответа ИИ должно пройти >= ai_idle_sec
+        can_reply = (idle_sec == 0) or (idle_in_chat >= idle_sec and since_last_ai >= idle_sec)
+        if can_reply:
+            if await consume_ai_quota(owner_id):
+                last_ai_reply_ts[(owner_id, chat_id)] = now_ts
+                ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
+                if ai_reply:
+                    p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
+                    await send_business_reply(message, f"{p_icon} {ai_reply}")
 
 
 @router.callback_query(F.data.startswith("calc_"))
@@ -2490,7 +2806,7 @@ async def handle_calc_callbacks(callback: CallbackQuery):
             expr = safe_eval_calc(expr)
             if expr == "Ошибка":
                 state["expr"] = ""
-                await callback.message.edit_text("🧮 <b>Калькулятор</b>\\n<code>Ошибка вычисления</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
+                await callback.message.edit_text("🧮 <b>Калькулятор</b>\n<code>Ошибка вычисления</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
                 await callback.answer()
                 return
         else:
@@ -2499,7 +2815,7 @@ async def handle_calc_callbacks(callback: CallbackQuery):
 
         state["expr"] = expr
         display = expr if expr else "0"
-        await callback.message.edit_text(f"🧮 <b>Калькулятор</b>\\n<code>{display}</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
+        await callback.message.edit_text(f"🧮 <b>Калькулятор</b>\n<code>{display}</code>", reply_markup=build_calc_keyboard(), parse_mode="HTML")
         await callback.answer()
     except Exception as e:
         logging.error(f"Ошибка в калькуляторе: {e}")
@@ -2536,10 +2852,10 @@ async def handle_edited_business_message(message: Message, bot: Bot):
             await bot.send_message(
                 chat_id=owner_id,
                 text=(
-                    f"✏️ <b>Сообщение изменено</b>\\n"
-                    f"💬 Чат: {escape_html(chat_title)}\\n"
-                    f"👤 Кто: {escape_html(who)}\\n"
-                    f"📝 Было: <code>{escape_html(old_text[:400])}</code>\\n"
+                    f"✏️ <b>Сообщение изменено</b>\n"
+                    f"💬 Чат: {escape_html(chat_title)}\n"
+                    f"👤 Кто: {escape_html(who)}\n"
+                    f"📝 Было: <code>{escape_html(old_text[:400])}</code>\n"
                     f"🆕 Стало: <code>{escape_html(new_text[:400])}</code>"
                 ),
                 parse_mode="HTML"
@@ -2602,9 +2918,9 @@ async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: 
             await bot.send_message(
                 chat_id=owner_id,
                 text=(
-                    f"🗑 <b>Сообщение удалено</b>\\n"
-                    f"💬 Чат: {escape_html(c_title)}\\n"
-                    f"👤 Кто: {escape_html(who)}\\n"
+                    f"🗑 <b>Сообщение удалено</b>\n"
+                    f"💬 Чат: {escape_html(c_title)}\n"
+                    f"👤 Кто: {escape_html(who)}\n"
                     f"📝 Текст: <code>{escape_html(text_info)}</code>"
                 ),
                 parse_mode="HTML"
