@@ -1,10 +1,23 @@
 import asyncio
 import logging
+import os
 import random
+import re
 import time
+import aiohttp
 from aiogram import Router, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+
+try:
+    import llmf
+except ImportError:
+    llmf = None
+
+try:
+    from words_dict import RU_WORDS as _DICT_RU, EN_WORDS as _DICT_EN
+except ImportError:
+    _DICT_RU, _DICT_EN = set(), set()
 
 games_router = Router()
 
@@ -13,12 +26,48 @@ ttt_games = {}          # .x — Крестики-нолики 3x3
 checkers_games = {}     # .sh / .checkers — Шашки 8x8
 bs_games = {}           # .s — Морской бой 5x5 (4 корабля): расстановка в ЛС -> бой в чате
 bs_user_map = {}        # user_id -> game_id (поиск активного морского боя игрока из ЛС)
+word_games = {}         # .w — Игра в слова (с проверкой существования слова через ИИ / words_dict)
+word_valid_cache = {}   # (lang, word) -> bool
 duel_games = {}         # .duel — Ковбойская дуэль на реакцию
 dice_games = {}         # .b — Кости с настоящим эмодзи-кубиком 🎲
-basket_games = {}       # .bb / .basket — Баскетбол 🏀 до 5 очков
-bowling_games = {}      # .bw / .bowl — Боулинг / кегли 🎳 (страйк = +5 баллов)
+basket_games = {}       # .bb / .basket — Баскетбол 🏀 до 3 очков
+bowling_games = {}      # .bw / .bowl — Боулинг / кегли 🎳 (страйк = +6 баллов)
 rps_games = {}          # .rps — Камень-ножницы-бумага
 coin_games = {}         # .or — Монетка (Орёл / Решка)
+
+# Предлоги, союзы, частицы и местоимения (RU + EN), которые нельзя засчитывать как слова
+STOP_WORDS = {
+    # Русские предлоги, союзы, частицы, междометия
+    "без", "безо", "близ", "в", "во", "вместо", "вне", "внутри", "внутрь", "возле",
+    "вокруг", "впереди", "вроде", "вслед", "вследствие", "для", "до", "за", "из",
+    "изо", "из-за", "из-под", "к", "ко", "кроме", "между", "меж", "мимо", "на",
+    "над", "надо", "напротив", "о", "об", "обо", "около", "от", "ото", "перед",
+    "передо", "пред", "по", "под", "подо", "позади", "помимо", "поперёк", "поперек",
+    "после", "посреди", "при", "про", "против", "ради", "с", "со", "сверх", "свыше",
+    "сзади", "сквозь", "следом", "согласно", "среди", "средь", "у", "через", "чрез",
+    "и", "а", "но", "да", "или", "либо", "то", "не", "ни", "же", "ли", "ль",
+    "бы", "б", "ведь", "вон", "вот", "даже", "едва", "если", "ещё", "еще", "уж",
+    "уже", "что", "чтобы", "чтоб", "как", "когда", "хотя", "хоть", "пусть", "пускай",
+    "лишь", "только", "пока", "зато", "однако", "причём", "притом", "также", "тоже",
+    "он", "она", "оно", "они", "мы", "вы", "ты", "я", "меня", "тебя", "его", "её",
+    "их", "нас", "вас", "мне", "тебе", "ему", "ей", "им", "нам", "вам", "кем", "чем",
+    "кто", "чей", "чья", "чьё", "чьи", "это", "тот", "эта", "этот", "эти", "те",
+    "весь", "вся", "всё", "все", "сам", "сама", "само", "сами", "такой", "какой",
+    "тут", "там", "где", "куда", "откуда", "зачем", "почему", "так", "очень", "ну",
+    "ой", "ах", "ох", "эх", "ура", "ага", "угу", "нет", "ок", "окей", "ато",
+    # Английские предлоги, артикли, союзы, местоимения
+    "a", "an", "the", "in", "on", "at", "to", "for", "of", "with", "by", "from",
+    "up", "about", "into", "over", "after", "under", "again", "further", "then",
+    "once", "here", "there", "when", "where", "why", "how", "all", "any", "both",
+    "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not",
+    "only", "own", "same", "so", "than", "too", "very", "can", "will", "just",
+    "and", "but", "or", "if", "because", "as", "until", "while", "out", "off",
+    "down", "above", "below", "between", "through", "during", "before", "he",
+    "she", "it", "we", "they", "you", "me", "him", "her", "us", "them", "my",
+    "your", "his", "its", "our", "their", "this", "that", "these", "those", "is",
+    "am", "are", "was", "were", "be", "been", "being", "have", "has", "had", "do",
+    "does", "did", "yes", "ok", "okay", "hi", "hello", "bye"
+}
 
 
 async def _safe_delete_msg(message: Message):
@@ -272,18 +321,16 @@ def _get_checkers_piece_moves(board: list[list[str]], r: int, c: int) -> tuple[l
 
 
 def _all_checkers_moves(board: list[list[str]], side: str) -> dict[tuple[int, int], list[tuple]]:
-    all_simple = {}
-    all_captures = {}
+    all_moves = {}
     for r in range(8):
         for c in range(8):
             p = board[r][c]
             if p != " " and p.lower() == side:
                 simp, caps = _get_checkers_piece_moves(board, r, c)
-                if simp:
-                    all_simple[(r, c)] = simp
-                if caps:
-                    all_captures[(r, c)] = caps
-    return all_captures if all_captures else all_simple
+                combined = caps + simp
+                if combined:
+                    all_moves[(r, c)] = combined
+    return all_moves
 
 
 def _checkers_keyboard(chat_id: int) -> InlineKeyboardMarkup:
@@ -342,7 +389,7 @@ async def cb_checkers(callback: CallbackQuery):
 
     if board[r][c] != " " and board[r][c].lower() == turn and not game.get("must_continue"):
         if (r, c) not in valid_map:
-            await callback.answer("Этой шашкой сейчас нельзя ходить (проверь обязательное взятие)!", show_alert=True)
+            await callback.answer("У этой шашки нет доступных ходов!", show_alert=True)
             return
         game["selected"] = (r, c)
         await callback.message.edit_reply_markup(reply_markup=_checkers_keyboard(chat_id))
@@ -1049,9 +1096,9 @@ async def cb_dice(callback: CallbackQuery):
 
 
 # =====================================================================
-# 5. БАСКЕТБОЛ (.bb / .basket) — ЭМОДЗИ 🏀, ПОПАДАНИЕ = +1 ОЧКО, ИГРА ДО 5
+# 5. БАСКЕТБОЛ (.bb / .basket) — ЭМОДЗИ 🏀, ПОПАДАНИЕ = +1 ОЧКО, ИГРА ДО 3
 # =====================================================================
-TARGET_BASKET_SCORE = 5
+TARGET_BASKET_SCORE = 3
 
 
 @games_router.callback_query(F.data.startswith("basket_"))
@@ -1155,7 +1202,7 @@ async def cb_basket(callback: CallbackQuery):
 
 
 # =====================================================================
-# 6. БОУЛИНГ / КЕГЛИ (.bw / .bowl) — ЭМОДЗИ 🎳, СТРАЙК = +5 БАЛЛОВ
+# 6. БОУЛИНГ / КЕГЛИ (.bw / .bowl) — ЭМОДЗИ 🎳, СТРАЙК = +6 БАЛЛОВ
 # =====================================================================
 BOWL_ROUNDS = 3
 _BOWL_PINS_MAP = {
@@ -1217,7 +1264,7 @@ async def cb_bowl(callback: CallbackQuery):
 
     pins = _BOWL_PINS_MAP.get(val, 0)
     is_strike = (val == 6)
-    gained = 5 if is_strike else pins
+    gained = 6 if is_strike else pins
 
     game[f"{active_key}_score"] += gained
     game[f"{active_key}_throws"] += 1
@@ -1229,7 +1276,7 @@ async def cb_bowl(callback: CallbackQuery):
     actor_name = p1n if active_key == "p1" else p2n
 
     if is_strike:
-        throw_line = f"🔥 <b>СТРАЙК!!</b> <b>{actor_name}</b> сбил все кегли и получил <b>+5 баллов</b>!"
+        throw_line = f"🔥 <b>СТРАЙК!!</b> <b>{actor_name}</b> сбил все кегли и получил <b>+6 баллов</b>!"
     elif pins == 0:
         throw_line = f"💨 Шар ушёл в желоб! <b>{actor_name}</b> сбил 0 кеглей (<b>0 баллов</b>)."
     else:
@@ -1271,7 +1318,7 @@ async def cb_bowl(callback: CallbackQuery):
         chat_id,
         callback.message.message_id,
         (
-            f"🎳 <b>Боулинг (Раунд {cur_round}/{BOWL_ROUNDS} | Страйк = +5 баллов)</b>\n\n"
+            f"🎳 <b>Боулинг (Раунд {cur_round}/{BOWL_ROUNDS} | Страйк = +6 баллов)</b>\n\n"
             f"{throw_line}\n"
             f"📊 Счёт: <b>{p1n}</b> {s1} : {s2} <b>{p2n}</b>\n\n"
             f"Следующим бросает: <b>{next_name}</b>"
@@ -1374,7 +1421,297 @@ async def cb_coin(callback: CallbackQuery):
 
 
 # =====================================================================
-# 9. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .s, .sh, .duel, .b, .bb, .bw, .rps, .or)
+# 9. ПРОВЕРКА СЛОВ В ИГРЕ .w ЧЕРЕЗ ONEKEY-AI / LLMF + ЗАПАСНОЙ СЛОВАРЬ
+# =====================================================================
+_RU_WORD_RE = re.compile(r"^[а-яё]+(?:-[а-яё]+)?$")
+_EN_WORD_RE = re.compile(r"^[a-z]+(?:-[a-z]+)?$")
+_RU_VOWELS = set("аеёиоуыэюя")
+_EN_VOWELS = set("aeiouy")
+
+
+def _call_llmf_word_check_sync(prompt: str) -> str | None:
+    if llmf is None:
+        return None
+    try:
+        msgs = [
+            {"role": "system", "content": "Ты строгий орфографический словарь. Отвечай строго одним словом: YES или NO."},
+            {"role": "user", "content": prompt},
+        ]
+        if hasattr(llmf, "chat"):
+            try:
+                res = llmf.chat(msgs, max_tokens=8)
+            except TypeError:
+                res = llmf.chat(msgs)
+            if isinstance(res, str) and res.strip():
+                return res.strip()
+            if isinstance(res, dict):
+                txt = res.get("content") or res.get("text") or res.get("response")
+                if txt:
+                    return str(txt).strip()
+        if hasattr(llmf, "Client"):
+            client = llmf.Client()
+            if hasattr(client, "chat"):
+                try:
+                    res = client.chat(msgs, max_tokens=8)
+                except TypeError:
+                    res = client.chat(msgs)
+                if isinstance(res, str) and res.strip():
+                    return res.strip()
+                if isinstance(res, dict):
+                    txt = res.get("content") or res.get("text") or res.get("response")
+                    if txt:
+                        return str(txt).strip()
+        if hasattr(llmf, "generate"):
+            try:
+                res = llmf.generate(prompt, max_tokens=8)
+            except TypeError:
+                res = llmf.generate(prompt)
+            if res:
+                return str(res).strip()
+    except Exception as e:
+        logging.warning(f"llmf word check error: {e}")
+    return None
+
+
+WORD_TURN_TIMEOUT = 10  # секунд на ответ в игре .w
+
+
+def _render_timer_bar(remaining: int, total: int = WORD_TURN_TIMEOUT) -> str:
+    filled = max(0, min(total, remaining))
+    bar = "🟩" * filled + "⬜" * (total - filled)
+    return f"⏳ Осталось: <b>{remaining} сек.</b>\n{bar}"
+
+
+def _cancel_word_timer(game: dict):
+    task = game.get("timer_task")
+    if task and not task.done():
+        task.cancel()
+    game["timer_task"] = None
+
+
+async def _delete_word_timer_msg(bot, conn_id: str | None, chat_id: int, game: dict):
+    msg_id = game.get("timer_msg_id")
+    game["timer_msg_id"] = None
+    if not msg_id:
+        return
+    try:
+        if conn_id:
+            await bot.delete_business_messages(business_connection_id=conn_id, message_ids=[msg_id])
+        else:
+            await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+    except Exception:
+        pass
+
+
+async def _word_turn_timer_worker(bot, conn_id: str | None, chat_id: int, round_token: int):
+    w_game = word_games.get(chat_id)
+    if not w_game or w_game.get("round_token") != round_token or w_game.get("finished"):
+        return
+
+    timer_msg_id = None
+    try:
+        init_text = _render_timer_bar(WORD_TURN_TIMEOUT, WORD_TURN_TIMEOUT)
+        if conn_id:
+            sent = await bot.send_message(business_connection_id=conn_id, chat_id=chat_id, text=init_text, parse_mode="HTML")
+        else:
+            sent = await bot.send_message(chat_id=chat_id, text=init_text, parse_mode="HTML")
+        timer_msg_id = sent.message_id
+        if word_games.get(chat_id) is w_game and w_game.get("round_token") == round_token:
+            w_game["timer_msg_id"] = timer_msg_id
+    except Exception:
+        timer_msg_id = None
+
+    start_ts = time.monotonic()
+    last_shown = WORD_TURN_TIMEOUT
+
+    try:
+        while True:
+            await asyncio.sleep(0.5)
+            w_game = word_games.get(chat_id)
+            if not w_game or w_game.get("round_token") != round_token or w_game.get("finished"):
+                return
+
+            elapsed = time.monotonic() - start_ts
+            remaining = max(0, int(WORD_TURN_TIMEOUT - elapsed + 0.999))
+
+            if remaining <= 0:
+                break
+
+            if remaining != last_shown and timer_msg_id:
+                last_shown = remaining
+                await _safe_edit(
+                    bot,
+                    conn_id,
+                    chat_id,
+                    timer_msg_id,
+                    _render_timer_bar(remaining, WORD_TURN_TIMEOUT),
+                    None
+                )
+    except asyncio.CancelledError:
+        return
+
+    w_game = word_games.get(chat_id)
+    if not w_game or w_game.get("round_token") != round_token or w_game.get("finished"):
+        return
+
+    w_game["finished"] = True
+    loser_name = w_game.get("next_user_name") or "Соперник"
+    winner_name = w_game.get("last_user_name") or "Игрок"
+    total_words = len(w_game["used"])
+    del word_games[chat_id]
+
+    text_out = (
+        f"⏰ <b>Время вышло ({WORD_TURN_TIMEOUT} сек)!</b>\n\n"
+        f"❌ <b>{loser_name}</b> не успел(а) назвать слово.\n"
+        f"🏆 Победил(а): <b>{winner_name}</b>!\n"
+        f"📊 Всего названо слов: <b>{total_words}</b>."
+    )
+    if timer_msg_id:
+        await _safe_edit(bot, conn_id, chat_id, timer_msg_id, text_out, None)
+    else:
+        try:
+            if conn_id:
+                await bot.send_message(business_connection_id=conn_id, chat_id=chat_id, text=text_out, parse_mode="HTML")
+            else:
+                await bot.send_message(chat_id=chat_id, text=text_out, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+async def _start_word_timer(bot, conn_id: str | None, chat_id: int, w_game: dict):
+    _cancel_word_timer(w_game)
+    await _delete_word_timer_msg(bot, conn_id, chat_id, w_game)
+    token = w_game.get("round_token", 0) + 1
+    w_game["round_token"] = token
+    w_game["timer_task"] = asyncio.create_task(
+        _word_turn_timer_worker(bot, conn_id, chat_id, token)
+    )
+
+
+_ai_http_session: aiohttp.ClientSession | None = None
+
+
+def _get_ai_http_session() -> aiohttp.ClientSession:
+    global _ai_http_session
+    if _ai_http_session is None or _ai_http_session.closed:
+        _ai_http_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=4.5),
+            connector=aiohttp.TCPConnector(limit=20, ttl_dns_cache=300),
+        )
+    return _ai_http_session
+
+
+async def _check_word_exists_ai(word: str, lang: str) -> bool:
+    """
+    Проверяет существование слова через ИИ (onekey-ai.lol / OpenAI-совместимый API),
+    при отсутствии API-ключа или сбое — использует запасной локальный словарь words_dict.py.
+    """
+    cache_key = (lang, word)
+    if cache_key in word_valid_cache:
+        return word_valid_cache[cache_key]
+
+    if word in STOP_WORDS:
+        word_valid_cache[cache_key] = False
+        return False
+
+    lang_code = "RU" if lang == "ru" else "EN"
+    prompt = f"[{lang_code}] Real dictionary word: {word}? Answer YES or NO."
+    raw_answer: str | None = None
+
+    api_key = (
+        os.getenv("AI_API_KEY")
+        or os.getenv("GROQ_API_KEY")
+        or os.getenv("OPENROUTER_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or ""
+    ).strip()
+
+    if api_key:
+        base_url = os.getenv("AI_BASE_URL", "https://api.onekey-ai.lol/v1").strip().rstrip("/")
+        if not base_url.endswith("/v1"):
+            base_url = f"{base_url}/v1"
+        model = (os.getenv("WORD_AI_MODEL") or os.getenv("AI_MODEL") or "deepseek-flash").strip()
+
+        url = f"{base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "Strict spellchecker. Reply ONLY YES or NO."},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": 5,
+            "temperature": 0.0,
+        }
+        try:
+            session = _get_ai_http_session()
+            async with session.post(url, json=payload, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    choices = data.get("choices") or []
+                    if choices:
+                        raw_answer = (choices[0].get("message", {}).get("content") or "").strip()
+                else:
+                    err_txt = await resp.text()
+                    logging.warning(f"onekey-ai status {resp.status}: {err_txt[:200]}")
+        except Exception as e:
+            logging.warning(f"API проверка слова '{word}' не удалась: {e}")
+
+    if not raw_answer and llmf is not None:
+        try:
+            raw_answer = await asyncio.wait_for(
+                asyncio.to_thread(_call_llmf_word_check_sync, prompt),
+                timeout=3.5
+            )
+        except Exception:
+            raw_answer = None
+
+    if raw_answer:
+        ans_up = raw_answer.upper()
+        is_valid = ("YES" in ans_up or "ДА" in ans_up) and ("NO" not in ans_up and "НЕТ" not in ans_up)
+        word_valid_cache[cache_key] = is_valid
+        return is_valid
+
+    local_dict = _DICT_RU if lang == "ru" else _DICT_EN
+    if local_dict:
+        return word in local_dict
+
+    return not bool(re.search(r"(.)\1\1", word))
+
+
+def _validate_word_entry(raw_text: str, lang: str | None) -> tuple[bool, str, str | None]:
+    stripped = raw_text.strip().lower()
+    if not stripped or " " in stripped:
+        return False, "", None
+
+    word = stripped.strip(".,!?;:\"'()[]«»")
+    if len(word) < 3:
+        return False, "❌ Слово должно состоять минимум из <b>3 букв</b> (предлоги и союзы не считаются).", None
+
+    is_ru = bool(_RU_WORD_RE.match(word))
+    is_en = bool(_EN_WORD_RE.match(word))
+
+    if not is_ru and not is_en:
+        return False, "❌ Пиши одно обычное слово на одном языке (без цифр и смеси алфавитов).", None
+
+    detected = "ru" if is_ru else "en"
+
+    if lang and detected != lang:
+        lang_label = "русском" if lang == "ru" else "английском"
+        return False, f"❌ Игра идёт на <b>{lang_label}</b> языке! Нельзя переключать язык посреди игры.", None
+
+    if word in STOP_WORDS:
+        return False, f"❌ «<b>{word}</b>» — это предлог, союз, местоимение или несуществующее слово. Назови нормальное слово!", None
+
+    vowels = _RU_VOWELS if detected == "ru" else _EN_VOWELS
+    if not any(ch in vowels for ch in word):
+        return False, "❌ В слове должна быть хотя бы одна гласная буква.", None
+
+    return True, word, detected
+
+
+# =====================================================================
+# 10. ТЕКСТОВЫЙ ОБРАБОТЧИК ИГР (.x, .s, .sh, .w, .duel, .b, .bb, .bw, .rps, .or)
 # =====================================================================
 async def handle_game_text(message: Message, owner_id: int) -> bool:
     chat_id = message.chat.id
@@ -1459,6 +1796,49 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
                 reply_markup=_checkers_keyboard(chat_id),
                 parse_mode="HTML"
             )
+            return True
+
+        if text_lower == ".w":
+            await _safe_delete_msg(message)
+            if chat_id in word_games:
+                old_wg = word_games[chat_id]
+                old_wg["finished"] = True
+                _cancel_word_timer(old_wg)
+                await _delete_word_timer_msg(message.bot, message.business_connection_id, chat_id, old_wg)
+            word_games[chat_id] = {
+                "used": set(),
+                "last_char": None,
+                "last_user_id": None,
+                "last_user_name": None,
+                "next_user_name": None,
+                "last_word": None,
+                "lang": None,
+                "round_token": 0,
+                "timer_task": None,
+                "timer_msg_id": None,
+                "finished": False,
+            }
+            await message.answer(
+                f"🔤 <b>Игра в слова запущена!</b>\n\n"
+                f"Напишите первое слово в чат (от 3 букв, только реально существующие слова — проверяются через ИИ). "
+                f"После каждого хода у соперника будет <b>{WORD_TURN_TIMEOUT} сек</b> на ответ!\n"
+                f"Остановить игру: <code>.w stop</code>",
+                parse_mode="HTML"
+            )
+            return True
+
+        if text_lower == ".w stop":
+            await _safe_delete_msg(message)
+            if chat_id in word_games:
+                wg = word_games[chat_id]
+                wg["finished"] = True
+                _cancel_word_timer(wg)
+                await _delete_word_timer_msg(message.bot, message.business_connection_id, chat_id, wg)
+                total = len(wg["used"])
+                del word_games[chat_id]
+                await message.answer(f"🛑 Игра в слова остановлена. Всего названо слов: <b>{total}</b>.", parse_mode="HTML")
+            else:
+                await message.answer("⚠️ Активной игры в слова сейчас нет.")
             return True
 
         if text_lower == ".duel":
@@ -1550,7 +1930,7 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
             ])
             await message.answer(
                 f"🎳 <b>Боулинг ({BOWL_ROUNDS} раунда)</b>\n\n"
-                f"Сколько кеглей сбил — столько очков получил, а за <b>СТРАЙК = +5 баллов</b>!\n"
+                f"Сколько кеглей сбил — столько очков получил, а за <b>СТРАЙК = +6 баллов</b>!\n"
                 f"Первым бросает: <b>{user_name}</b>",
                 reply_markup=kb,
                 parse_mode="HTML"
@@ -1585,5 +1965,79 @@ async def handle_game_text(message: Message, owner_id: int) -> bool:
                 parse_mode="HTML"
             )
             return True
+
+    # Проверка слов, если в чате активна игра .w
+    if chat_id in word_games and text and not text_lower.startswith("."):
+        w_game = word_games[chat_id]
+
+        if " " in text.strip():
+            return False
+
+        ok, result_or_err, detected_lang = _validate_word_entry(text, w_game["lang"])
+        if not ok:
+            if result_or_err:
+                await message.answer(result_or_err, parse_mode="HTML")
+                return True
+            return False
+
+        clean_word = result_or_err
+
+        if w_game["last_user_id"] == user_id:
+            await message.answer("⏳ Сейчас очередь соперника назвать слово!")
+            return True
+
+        if clean_word in w_game["used"]:
+            await message.answer(f"❌ Слово <b>{clean_word}</b> уже было!", parse_mode="HTML")
+            return True
+
+        req_char = w_game["last_char"]
+        if req_char and clean_word[0] != req_char:
+            await message.answer(
+                f"❌ Слово должно начинаться на букву <b>«{req_char.upper()}»</b>!",
+                parse_mode="HTML"
+            )
+            return True
+
+        cur_token = w_game.get("round_token", 0)
+
+        # Проверка существования слова через ИИ (onekey-ai.lol) / запасной словарь
+        exists_in_dict = await _check_word_exists_ai(clean_word, detected_lang)
+
+        active_game = word_games.get(chat_id)
+        if (
+            not active_game
+            or active_game is not w_game
+            or active_game.get("finished")
+            or active_game.get("round_token", 0) != cur_token
+        ):
+            return True
+
+        if not exists_in_dict:
+            await message.answer(
+                f"❌ Слова «<b>{clean_word}</b>» не существует в словаре! Назови настоящее слово.",
+                parse_mode="HTML"
+            )
+            return True
+
+        if w_game["lang"] is None:
+            w_game["lang"] = detected_lang
+
+        trimmed = clean_word.rstrip("ьъы")
+        next_char = trimmed[-1] if trimmed else clean_word[-1]
+
+        w_game["used"].add(clean_word)
+        w_game["last_char"] = next_char
+        w_game["last_user_id"] = user_id
+        w_game["last_user_name"] = user_name
+        w_game["next_user_name"] = "Соперник"
+        w_game["last_word"] = clean_word
+
+        await message.answer(
+            f"✅ <b>{clean_word.capitalize()}</b> (#{len(w_game['used'])})\n"
+            f"Следующему игроку на букву: <b>«{next_char.upper()}»</b>",
+            parse_mode="HTML"
+        )
+        await _start_word_timer(message.bot, message.business_connection_id, chat_id, w_game)
+        return True
 
     return False
