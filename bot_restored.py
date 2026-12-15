@@ -88,9 +88,10 @@ except Exception:
 _default_db = str(DATA_DIR / "secretary_bot.db") if str(DATA_DIR) != "." else "secretary_bot.db"
 DB_PATH = os.getenv("DB_PATH", _default_db)
 
-TRIAL_SECONDS = 5 * 86400
 SUB_PRICE_STARS = 20
 SUB_PERIOD_SECONDS = 30 * 86400
+WELCOME_AI_BONUS = 10
+VIP_BUY_AI_BONUS = 10
 
 PRIMARY_ADMIN_ID = 7326365411
 ADMIN_IDS = {PRIMARY_ADMIN_ID} | {
@@ -502,8 +503,8 @@ def clean_ai_text(raw: str) -> str:
     return cleaned.strip()
 
 
-BASE_DAILY_AI_LIMIT = 6
-VIP_DAILY_AI_LIMIT = 12
+BASE_DAILY_AI_LIMIT = 0
+VIP_DAILY_AI_LIMIT = 5
 
 
 def _today_str() -> str:
@@ -523,8 +524,8 @@ async def get_user_settings(owner_id: int) -> dict:
         await db_execute(
             "INSERT OR IGNORE INTO user_settings "
             "(owner_id, trial_started_at, sub_until, ai_quota, ai_daily_used, ai_daily_date, is_connected, last_conn_id) "
-            "VALUES (?, ?, 0, 0, 0, ?, 0, '')",
-            (owner_id, now_ts, today)
+            "VALUES (?, ?, 0, ?, 0, ?, 0, '')",
+            (owner_id, now_ts, WELCOME_AI_BONUS, today)
         )
         return {
             "notify_deleted": True,
@@ -535,7 +536,7 @@ async def get_user_settings(owner_id: int) -> dict:
             "custom_prompt": "",
             "trial_started_at": now_ts,
             "sub_until": 0.0,
-            "ai_quota": 0,
+            "ai_quota": WELCOME_AI_BONUS,
             "ai_daily_used": 0,
             "ai_daily_date": today,
             "is_connected": False,
@@ -607,7 +608,6 @@ def evaluate_subscription_from_cfg(owner_id: int, cfg: dict, now_ts: float | Non
 
     now = now_ts if now_ts is not None else time.time()
     sub_until = cfg["sub_until"]
-    trial_end = cfg["trial_started_at"] + TRIAL_SECONDS
 
     if sub_until > now:
         return {
@@ -616,18 +616,11 @@ def evaluate_subscription_from_cfg(owner_id: int, cfg: dict, now_ts: float | Non
             "remaining": sub_until - now,
             "sub_until": sub_until,
         }
-    if trial_end > now:
-        return {
-            "active": True,
-            "mode": "trial",
-            "remaining": trial_end - now,
-            "sub_until": trial_end,
-        }
     return {
-        "active": False,
-        "mode": "expired",
+        "active": True,
+        "mode": "free",
         "remaining": 0.0,
-        "sub_until": max(sub_until, trial_end),
+        "sub_until": 0.0,
     }
 
 
@@ -1315,24 +1308,25 @@ async def build_tariffs_text(owner_id: int) -> str:
         status_line = "⭐️ <b>Активен статус администратора</b>"
     elif st["mode"] == "paid":
         status_line = f"✅ <b>Активен Донат (ВИП)</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
-    elif st["mode"] == "trial":
-        status_line = f"🎁 <b>Активен пробный период (5 дней)</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
     else:
-        status_line = "🔒 <b>Пробный период (5 дней) завершён</b>\nДля продолжения работы оформите Донат (ВИП)."
+        status_line = "👤 <b>Базовый тариф</b>"
 
-    daily_left = max(0, daily_limit - cfg["ai_daily_used"])
-    quota_str = f"<b>{daily_left}/{daily_limit}</b> сегодня + <b>{cfg['ai_quota']}</b> доп."
+    if daily_limit > 0:
+        daily_left = max(0, daily_limit - cfg["ai_daily_used"])
+        quota_str = f"<b>{daily_left}/{daily_limit}</b> сегодня + <b>{cfg['ai_quota']}</b> доп."
+    else:
+        quota_str = f"<b>{cfg['ai_quota']} шт.</b> (ежедневных: <b>0</b>)"
 
     return (
         f"⭐️ <b>Донат и привилегии ВИП</b>\n\n"
         f"{status_line}\n"
         f"🤖 Остаток запросов ИИ (<code>.ai</code>): {quota_str}\n\n"
         f"💎 <b>Что даёт ВИП на 30 дней ({SUB_PRICE_STARS} ⭐️):</b>\n"
-        f"• Доступ ко всем функциям бота после теста (автоответчик, логи удаления/изменения, стикер-цитаты, утилиты и мини-игры).\n"
-        f"• Увеличенный лимит команды <code>.ai</code>: <b>{VIP_DAILY_AI_LIMIT} запросов ИИ в день</b> вместо <b>{BASE_DAILY_AI_LIMIT}</b>.\n"
-        f"• Возможность докупать пакеты запросов ИИ (<b>5 ⭐️ за 5 запросов</b>).\n\n"
+        f"• Ежедневно начисляется <b>{VIP_DAILY_AI_LIMIT} запросов к <code>.ai</code> в день</b> (на обычном тарифе — <b>{BASE_DAILY_AI_LIMIT}</b>).\n"
+        f"• При покупке ВИП сразу начисляется бонус <b>+{VIP_BUY_AI_BONUS} запросов (токенов)</b> к <code>.ai</code>.\n\n"
         f"📌 <b>Базовые условия:</b>\n"
-        f"• Новым пользователям даётся <b>5 дней бесплатного теста</b> и <b>{BASE_DAILY_AI_LIMIT} запросов ИИ (<code>.ai</code>) в день</b>."
+        f"• Всем новым пользователям при старте даётся <b>{WELCOME_AI_BONUS} запросов к <code>.ai</code></b> (без ежедневного пополнения).\n"
+        f"• Дополнительные запросы можно докупить отдельно (<b>5 ⭐️ за 5 запросов</b>)."
     )
 
 
@@ -1391,9 +1385,8 @@ async def cmd_start(message: Message):
         st = evaluate_subscription_from_cfg(owner_id, cfg)
         badge = (
             "⭐️ Админ" if st["mode"] == "admin"
-            else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
-            else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
-            else "🔒 Тест истёк (20 ⭐️/мес)"
+            else f"✅ ВИП ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
+            else "👤 Базовый"
         )
         is_conn = cfg["is_connected"] or (owner_id in business_owners.values())
         header = (
@@ -1509,11 +1502,12 @@ async def handle_successful_payment(message: Message):
     is_conn = cfg["is_connected"] or (owner_id in business_owners.values())
     if payload.startswith("sub_30d_"):
         new_until = await grant_subscription_days(owner_id, 30)
+        new_quota = await grant_ai_quota(owner_id, VIP_BUY_AI_BONUS)
         rem = format_time_left(new_until - time.time())
         await message.answer(
             f"🎉 <b>Оплата прошла успешно!</b>\n\n"
             f"ВИП-подписка активирована на 30 дней (осталось: <b>{rem}</b>).\n"
-            f"Все функции бота в бизнес-чатах снова доступны!",
+            f"🎁 Бонус: начислено <b>+{VIP_BUY_AI_BONUS}</b> запросов к <code>.ai</code> (всего доп. запросов: <b>{new_quota}</b>) + ежедневно <b>{VIP_DAILY_AI_LIMIT} запросов в день</b>!",
             reply_markup=await build_main_menu_keyboard(owner_id, is_connected=is_conn),
             parse_mode="HTML"
         )
@@ -1745,9 +1739,8 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         st = evaluate_subscription_from_cfg(owner_id, cfg)
         badge = (
             "⭐️ Админ" if st["mode"] == "admin"
-            else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
-            else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
-            else "🔒 Тест истёк (20 ⭐️/мес)"
+            else f"✅ ВИП ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
+            else "👤 Базовый"
         )
         is_conn = cfg["is_connected"] or (owner_id in business_owners.values())
         header = (
@@ -2507,7 +2500,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 await send_business_reply(message, "❌ Напиши вопрос после команды: <code>.ai сколько цифр в числе пи?</code>", parse_mode="HTML")
                 return
             if not await consume_ai_quota(owner_id):
-                await send_business_reply(message, "⚠️ Дневной лимит ИИ и доп. пакет исчерпаны. Докупить запросы можно в боте: /tariffs", parse_mode="HTML")
+                await send_business_reply(message, "⚠️ Запросы к <code>.ai</code> исчерпаны. Оформить ВИП или докупить пакет можно в боте: /tariffs", parse_mode="HTML")
                 return
 
             wait_msg = await send_business_reply(message, "🧠 <i>Думаю над ответом •</i>", parse_mode="HTML")
