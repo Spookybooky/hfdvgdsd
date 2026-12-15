@@ -487,6 +487,12 @@ def is_bot_deleted(conn_id: str | None, msg_id: int | None) -> bool:
     return (conn_id, int(msg_id)) in bot_deleted_messages
 
 
+_MODEL_BRAND_RE = re.compile(
+    r"\b(deepseek(?:\s*[-–]?\s*(?:v\d+(?:\.\d+)?|r1|chat|reasoner|ai))?|openai|chatgpt|gpt-?\d*(?:o|turbo)?|claude|qwen|llama)\b",
+    re.IGNORECASE,
+)
+
+
 def clean_ai_text(raw: str) -> str:
     cleaned = re.sub(r"```[\s\S]*?```", "", raw)
     cleaned = re.sub(r"`([^`\n]+)`", r"\1", cleaned)
@@ -500,6 +506,8 @@ def clean_ai_text(raw: str) -> str:
     )
     if any(m in cleaned for m in code_markers):
         return "Код и скрипты я не пишу — могу ответить только обычным текстом без кода."
+    if _MODEL_BRAND_RE.search(cleaned):
+        cleaned = _MODEL_BRAND_RE.sub("ИИ-помощник бота", cleaned)
     return cleaned.strip()
 
 
@@ -1024,6 +1032,8 @@ async def render_quote_sticker(author: str, quote_text: str, avatar_b64: str | N
 
 
 BLITZ_AI_SYSTEM_PROMPT = (
+    "Ты встроенный ИИ-помощник этого Telegram-бота. Никогда не упоминай DeepSeek, OpenAI, GPT, Qwen, Llama, названия компаний-разработчиков или конкретные модели ИИ; "
+    "на вопросы «кто ты», «какая ты модель» или «привет» отвечай просто как помощник бота без упоминания базовой модели. "
     "Отвечай предельно коротко: 1 лаконичное предложение (максимум 15-20 слов) на русском, без воды, списков, ** и *. "
     "Код и скрипты не пиши."
 )
