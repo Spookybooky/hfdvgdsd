@@ -57,17 +57,17 @@ def _sanitize_base_url(raw: str) -> str:
     return s.rstrip("/")
 
 
-AI_BASE_URL = _sanitize_base_url(os.getenv("AI_BASE_URL") or "https://api.deepseek.com")
-if AI_BASE_URL and not AI_BASE_URL.endswith("/v1") and "deepseek.com" in AI_BASE_URL.lower():
+AI_BASE_URL = _sanitize_base_url(os.getenv("AI_BASE_URL") or "https://api.example.invalid")
+if AI_BASE_URL and not AI_BASE_URL.endswith("/v1") and "example.invalid" not in AI_BASE_URL.lower():
     AI_BASE_URL = f"{AI_BASE_URL}/v1"
 
-AI_MODEL = (os.getenv("AI_MODEL") or "deepseek-chat").strip().strip('"').strip("'")
+AI_MODEL = (os.getenv("AI_MODEL") or "default-chat").strip().strip('"').strip("'")
 
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-_env_groq_model = (os.getenv("GROQ_MODEL") or "").strip().strip('"').strip("'")
-GROQ_MODELS = [
+CHAT_BASE_URL = "https://api.groq.com/openai/v1"
+_env_chat_model = (os.getenv("CHAT_MODEL") or os.getenv("GROQ_MODEL") or "").strip().strip('"').strip("'")
+CHAT_MODELS = [
     m for m in [
-        _env_groq_model,
+        _env_chat_model,
         "llama-3.3-70b-versatile",
         "llama-3.1-8b-instant",
     ] if m
@@ -218,25 +218,25 @@ async def db_fetchone(query: str, params: tuple = ()):
 
 COMMAND_CATEGORIES = {
     "main": {
-        "title": "⚙️ Основные и ИИ",
-        "desc": "Нейросеть, автоответчик в ЛС, AFK-режим, выбор/рандом и поиск по переписке.",
+        "title": "⚙️ Основные и помощь",
+        "desc": "Быстрые ответы, автоответчик в ЛС, AFK-режим, выбор/рандом и поиск по переписке.",
         "commands": {
             "ai": {
-                "btn": "🤖 Вопрос нейросети",
+                "btn": "🤖 Быстрый ответ",
                 "syntax": ".ai [вопрос]",
                 "desc": "Отвечает на любой вопрос прямо в чате без лишней воды.",
                 "example": ".ai сколько цифр в числе пи?"
             },
             "autoreply": {
-                "btn": "💬 ИИ-автоответчик",
+                "btn": "💬 Автоответчик",
                 "syntax": ".autoreply on / off",
-                "desc": "Включает или выключает ИИ-секретаря, который общается с собеседниками, пока тебя нет.",
+                "desc": "Включает или выключает автоответчик, который общается с собеседниками, пока тебя нет.",
                 "example": ".autoreply on"
             },
             "prompt": {
-                "btn": "📝 Характер и промпт ИИ",
+                "btn": "📝 Характер и инструкция",
                 "syntax": ".prompt [текст] / .prompt reset",
-                "desc": "Задаёт собственный характер или инструкцию для ИИ-автоответчика.",
+                "desc": "Задаёт собственный характер или инструкцию для автоответчика.",
                 "example": ".prompt Общайся легко и с юмором"
             },
             "afk": {
@@ -260,7 +260,7 @@ COMMAND_CATEGORIES = {
             "stats": {
                 "btn": "📊 Статистика чата",
                 "syntax": ".stats",
-                "desc": "Показывает количество сообщений в кэше, очередь автоудаления, статус мута, AFK и ИИ.",
+                "desc": "Показывает количество сообщений в кэше, очередь автоудаления, статус мута, AFK и автоответчика.",
                 "example": ".stats"
             },
         }
@@ -332,7 +332,7 @@ COMMAND_CATEGORIES = {
             "troll": {
                 "btn": "😈 Авто-троллинг сообщений",
                 "syntax": ".troll [anime / boomer / caps / goblin / drama] [сек]",
-                "desc": "На заданное число секунд (по умолчанию 30) применяет случайные изменения к твоим сообщениям: аниме, злой ворчун (boomer), капс, гоблин или драма.",
+                "desc": "На заданное число секунд (по умолчанию 30) применяет случайные изменения к твоим сообщениям: аниме, ворчун (boomer), капс, гоблин или драма.",
                 "example": ".troll boomer 60"
             },
             "spam": {
@@ -402,9 +402,9 @@ COMMAND_CATEGORIES = {
 
 PERSONAS = {
     "default": {
-        "title": "🤖 Помощник создателя",
+        "title": "🤖 Помощник в чате",
         "prompt": (
-            "Ты живой, дружелюбный и общительный ИИ-помощник владельца аккаунта в личной переписке Telegram "
+            "Ты живой, дружелюбный и общительный помощник в личной переписке "
             "(общаешься не от лица самого владельца, а как его напарник/ассистент, пока тот занят или отошёл). "
             "Поддерживай диалог естественно и тепло: отвечай по существу на тему сообщения собеседника, можешь "
             "задать уместный короткий встречный вопрос или поддержать разговор (1–3 коротких предложения на русском языке). "
@@ -414,7 +414,7 @@ PERSONAS = {
     "anime": {
         "title": "🌸 Аниме",
         "prompt": (
-            "Ты милый, энергичный и общительный аниме-помощник владельца Telegram-аккаунта (не сам владелец). "
+            "Ты милый, энергичный и общительный дружелюбный помощник в переписке (не сам владелец). "
             "Поддерживай разговор с собеседником живо и дружелюбно на русском языке (1–3 коротких предложения), "
             "интересуйся, как у него дела или о чём он хочет поболтать, с лёгкими эмодзи 🌸✨, без звёздочек ** или *."
         )
@@ -422,15 +422,15 @@ PERSONAS = {
     "strict": {
         "title": "⚖️ Деловой",
         "prompt": (
-            "Ты вежливый и тактичный деловой ассистент владельца аккаунта (не сам владелец). "
+            "Ты вежливый и тактичный помощник в переписке (не сам владелец). "
             "Поддерживай диалог корректно и по делу (1–2 предложения): уточни суть вопроса собеседника, "
             "помоги разобраться, если это в твоих силах, и поддержи конструктивное общение. Без звёздочек ** или *."
         )
     },
     "musk": {
-        "title": "🚀 Илон Маск",
+        "title": "🚀 Энергичный",
         "prompt": (
-            "Ты харизматичный техно-ассистент владельца аккаунта в духе Илона Маска (не сам владелец). "
+            "Ты харизматичный и энергичный помощник в переписке (не сам владелец). "
             "Общайся живо, с лёгким юмором и интересом к собеседнику на русском языке (1–3 коротких предложения), "
             "поддерживай беседу, без звёздочек ** или *."
         )
@@ -502,7 +502,8 @@ def clean_ai_text(raw: str) -> str:
     return cleaned.strip()
 
 
-DAILY_AI_LIMIT = 6
+BASE_DAILY_AI_LIMIT = 6
+VIP_DAILY_AI_LIMIT = 12
 
 
 def _today_str() -> str:
@@ -637,12 +638,21 @@ async def check_subscription_status(owner_id: int) -> dict:
     return evaluate_subscription_from_cfg(owner_id, cfg)
 
 
+async def get_daily_ai_limit(owner_id: int, cfg: dict | None = None, st: dict | None = None) -> int:
+    if cfg is None:
+        cfg = await get_user_settings(owner_id)
+    if st is None:
+        st = evaluate_subscription_from_cfg(owner_id, cfg)
+    if st["mode"] == "paid":
+        return VIP_DAILY_AI_LIMIT
+    return BASE_DAILY_AI_LIMIT
+
 
 async def consume_ai_quota(owner_id: int) -> bool:
-    if owner_id in ADMIN_IDS:
-        return True
     cfg = await get_user_settings(owner_id)
-    if cfg["ai_daily_used"] < DAILY_AI_LIMIT:
+    st = evaluate_subscription_from_cfg(owner_id, cfg)
+    daily_limit = await get_daily_ai_limit(owner_id, cfg, st)
+    if cfg["ai_daily_used"] < daily_limit:
         await update_user_setting(owner_id, "ai_daily_used", cfg["ai_daily_used"] + 1)
         return True
     if cfg["ai_quota"] > 0:
@@ -837,10 +847,10 @@ async def safe_delete_own_msg(msg: Message | None):
 
 
 HEART_VARIANTS = {
-    "1": ("🖤", "❤️", "✨"),      # Классическое красное на тёмном фоне
-    "2": ("🤍", "💖", "🌸"),      # Нежно-розовое на белом фоне
-    "3": ("🌌", "💜", "🔮"),      # Неоново-фиолетовое
-    "4": ("🖤", "🩵", "💎"),      # Ледяное голубое
+    "1": ("🖤", "❤️", "✨"),
+    "2": ("🤍", "💖", "🌸"),
+    "3": ("🌌", "💜", "🔮"),
+    "4": ("🖤", "🩵", "💎"),
 }
 
 
@@ -1063,17 +1073,16 @@ def _call_llmf_sync(messages: list[dict], max_tokens: int = 120) -> str | None:
             if res and str(res).strip():
                 return str(res).strip()
     except Exception as e:
-        logging.warning(f"llmf не ответил: {e}")
+        logging.warning(f"Резервный генератор не ответил: {e}")
     return None
 
 
 async def generate_direct_ai_response(messages: list[dict], max_tokens: int = 80) -> str | None:
     if not AI_API_KEY or not AI_BASE_URL or not AI_MODEL:
-        logging.warning("ИИ для .ai не настроен: проверь AI_API_KEY, AI_BASE_URL и AI_MODEL.")
+        logging.warning("Прямой ответ не настроен: проверь AI_API_KEY, AI_BASE_URL и AI_MODEL.")
         return None
 
-    # Защита от моделей рассуждений (reasoner), которые сжигают тысячи токенов на thinking
-    model_to_use = "deepseek-chat" if "reasoner" in AI_MODEL.lower() else AI_MODEL
+    model_to_use = "default-chat" if "reasoner" in AI_MODEL.lower() else AI_MODEL
     capped_tokens = min(int(max_tokens), 80)
     url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
     headers = {
@@ -1093,7 +1102,7 @@ async def generate_direct_ai_response(messages: list[dict], max_tokens: int = 80
             async with session.post(url, json=payload, headers=headers) as resp:
                 if resp.status != 200:
                     err_txt = await resp.text()
-                    logging.warning(f"AI API ({AI_MODEL} @ {url}) вернул {resp.status}: {err_txt[:200]}")
+                    logging.warning(f"API ответа вернул {resp.status}: {err_txt[:200]}")
                     return None
                 data = await resp.json()
                 choices = data.get("choices") or []
@@ -1104,48 +1113,56 @@ async def generate_direct_ai_response(messages: list[dict], max_tokens: int = 80
                 if reply:
                     return clean_ai_text(reply)
     except Exception as e:
-        logging.warning(f"Ошибка запроса к AI API ({AI_MODEL} @ {url}): {e}")
+        logging.warning(f"Ошибка запроса к API ответа: {e}")
 
     return None
 
 
-async def generate_groq_autoreply_response(messages: list[dict], max_tokens: int = 160) -> str | None:
-    if not GROQ_API_KEY:
-        logging.warning("GROQ_API_KEY не задан для ИИ-автоответчика.")
-        return None
-
-    url = f"{GROQ_BASE_URL}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
+async def generate_autoreply_response(messages: list[dict], max_tokens: int = 160) -> str | None:
     timeout = aiohttp.ClientTimeout(total=45, connect=10, sock_read=35)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        for model_name in GROQ_MODELS:
-            payload = {
-                "model": model_name,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": 0.6,
-            }
-            try:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    if resp.status != 200:
-                        err_txt = await resp.text()
-                        logging.warning(f"Groq ({model_name}) вернул {resp.status}: {err_txt[:200]}")
-                        continue
-                    data = await resp.json()
-                    choices = data.get("choices") or []
-                    if not choices:
-                        continue
-                    msg_obj = choices[0].get("message") or {}
-                    reply = (msg_obj.get("content") or "").strip()
-                    if reply:
-                        return clean_ai_text(reply)
-            except Exception as e:
-                logging.warning(f"Ошибка запроса к Groq ({model_name}): {e}")
-                continue
+    if GROQ_API_KEY:
+        url = f"{CHAT_BASE_URL}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        }
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for model_name in CHAT_MODELS:
+                payload = {
+                    "model": model_name,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.6,
+                }
+                try:
+                    async with session.post(url, json=payload, headers=headers) as resp:
+                        if resp.status != 200:
+                            err_txt = await resp.text()
+                            logging.warning(f"Автоответчик вернул {resp.status}: {err_txt[:200]}")
+                            continue
+                        data = await resp.json()
+                        choices = data.get("choices") or []
+                        if not choices:
+                            continue
+                        msg_obj = choices[0].get("message") or {}
+                        reply = (msg_obj.get("content") or "").strip()
+                        if reply:
+                            return clean_ai_text(reply)
+                except Exception as e:
+                    logging.warning(f"Ошибка запроса автоответчика: {e}")
+                    continue
+
+    fallback_direct = await generate_direct_ai_response(messages, max_tokens=min(max_tokens, 120))
+    if fallback_direct:
+        return fallback_direct
+
+    if llmf is not None:
+        try:
+            llmf_res = await asyncio.to_thread(_call_llmf_sync, messages, max_tokens)
+            if llmf_res:
+                return clean_ai_text(llmf_res)
+        except Exception as e:
+            logging.warning(f"Ошибка резервного ответа автоответчика: {e}")
 
     return None
 
@@ -1160,7 +1177,7 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
         "1. Общайся как живой собеседник-помощник владельца (не выдавай себя за самого владельца), "
         "поддерживай разговор, реагируй на смысл слов собеседника и при необходимости задавай короткий вопрос в ответ (1–3 предложения).\n"
         "2. Не пиши шаблонные отписки вроде «Владелец не в сети, я передам сообщение» на каждое сообщение — веди живую беседу.\n"
-        "3. НИКОГДА не пиши код и скрипты (ни для Roblox, ни на любом языке программирования). Если просят код или скрипт — коротко откажи.\n"
+        "3. НИКОГДА не пиши код и скрипты (ни для игр, ни на любом языке программирования). Если просят код или скрипт — коротко откажи.\n"
         "4. Без звёздочек (** или *).\n"
         "5. На прямые угрозы или незаконные запросы отвечай спокойно и нейтрально без поддержки."
     )
@@ -1173,7 +1190,7 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
         hist[:] = hist[-10:]
 
     messages = [{"role": "system", "content": system_prompt}] + hist
-    reply = await generate_groq_autoreply_response(messages, max_tokens=90)
+    reply = await generate_autoreply_response(messages, max_tokens=90)
     if reply:
         hist.append({"role": "assistant", "content": reply})
         return reply
@@ -1196,7 +1213,7 @@ async def build_main_menu_keyboard(owner_id: int | None = None, is_connected: bo
         [
             InlineKeyboardButton(text="📋 Команды", callback_data="cmd_cats"),
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings"),
-            InlineKeyboardButton(text="👑 ВИП", callback_data="open_tariffs"),
+            InlineKeyboardButton(text="⭐️ Донат", callback_data="open_tariffs"),
         ],
     ]
     if not is_connected:
@@ -1246,7 +1263,6 @@ def build_command_detail_keyboard(cat_key: str) -> InlineKeyboardMarkup:
     ])
 
 
-
 def build_connect_guide_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⚙️ Открыть настройки Telegram", url="tg://settings")],
@@ -1281,40 +1297,40 @@ def build_buy_ai_keyboard() -> InlineKeyboardMarkup:
 
 async def build_tariffs_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"👑 Купить ВИП на 1 месяц — {SUB_PRICE_STARS} ⭐️", callback_data="buy_sub_stars")],
-        [InlineKeyboardButton(text="🤖 Купить запросы ИИ (5 ⭐️ = 5 шт.)", callback_data="open_buy_ai")],
+        [InlineKeyboardButton(text=f"⭐️ Купить Донат (ВИП) на 30 дней — {SUB_PRICE_STARS} ⭐️", callback_data="buy_sub_stars")],
+        [InlineKeyboardButton(text="🤖 Купить запросы (5 ⭐️ = 5 шт.)", callback_data="open_buy_ai")],
         [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="open_tariffs")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
     ])
 
 
 async def build_tariffs_text(owner_id: int) -> str:
-    st = await check_subscription_status(owner_id)
+    cfg = await get_user_settings(owner_id)
+    st = evaluate_subscription_from_cfg(owner_id, cfg)
+    daily_limit = await get_daily_ai_limit(owner_id, cfg, st)
+
     if st["mode"] == "admin":
-        status_line = "👑 <b>Безлимитный доступ (Администратор)</b>"
+        status_line = "⭐️ <b>Активен статус администратора</b>"
     elif st["mode"] == "paid":
-        status_line = f"✅ <b>Активна ВИП-подписка</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
+        status_line = f"✅ <b>Активен Донат (ВИП)</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
     elif st["mode"] == "trial":
         status_line = f"🎁 <b>Активен пробный период (5 дней)</b>\n⏳ Осталось: <b>{format_time_left(st['remaining'])}</b>"
     else:
-        status_line = "🔒 <b>Пробный период (5 дней) завершён</b>\nДля продолжения работы оплатите подписку."
+        status_line = "🔒 <b>Пробный период (5 дней) завершён</b>\nДля продолжения работы оформите Донат (ВИП)."
 
-    cfg = await get_user_settings(owner_id)
-    if owner_id in ADMIN_IDS:
-        quota_str = "♾ Безлимит"
-    else:
-        daily_left = max(0, DAILY_AI_LIMIT - cfg["ai_daily_used"])
-        quota_str = f"<b>{daily_left}/{DAILY_AI_LIMIT}</b> сегодня + <b>{cfg['ai_quota']}</b> доп."
+    daily_left = max(0, daily_limit - cfg["ai_daily_used"])
+    quota_str = f"<b>{daily_left}/{daily_limit}</b> сегодня + <b>{cfg['ai_quota']}</b> доп."
 
     return (
-        f"👑 <b>ВИП-тарифы и запросы ИИ</b>\n\n"
+        f"⭐️ <b>Донат и привилегии ВИП</b>\n\n"
         f"{status_line}\n"
-        f"🤖 Остаток ИИ-запросов: {quota_str}\n\n"
-        f"📌 <b>Условия:</b>\n"
-        f"• Новым пользователям даётся <b>5 дней бесплатного теста</b>.\n"
-        f"• Ежедневно начисляется <b>{DAILY_AI_LIMIT} бесплатных запросов ИИ</b>.\n"
-        f"• Дополнительные запросы ИИ: <b>5 ⭐️ за 5 запросов</b> (можно выбрать любое количество).\n"
-        f"• Полный доступ к боту на 30 дней — <b>{SUB_PRICE_STARS} ⭐️ Telegram Stars</b>."
+        f"🤖 Остаток запросов: {quota_str}\n\n"
+        f"💎 <b>Что даёт ВИП на 30 дней ({SUB_PRICE_STARS} ⭐️):</b>\n"
+        f"• Доступ ко всем функциям бота после теста (автоответчик, логи удаления/изменения, стикер-цитаты, утилиты и мини-игры).\n"
+        f"• Увеличенный суточный лимит: <b>{VIP_DAILY_AI_LIMIT} запросов в день</b> вместо <b>{BASE_DAILY_AI_LIMIT}</b>.\n"
+        f"• Возможность докупать пакеты запросов (<b>5 ⭐️ за 5 запросов</b>).\n\n"
+        f"📌 <b>Базовые условия:</b>\n"
+        f"• Новым пользователям даётся <b>5 дней бесплатного теста</b> и <b>{BASE_DAILY_AI_LIMIT} запросов в день</b>."
     )
 
 
@@ -1323,15 +1339,16 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     del_status = "🟢 ВКЛ" if cfg["notify_deleted"] else "🔴 ВЫКЛ"
     edit_status = "🟢 ВКЛ" if cfg["notify_edited"] else "🔴 ВЫКЛ"
     ai_status = "🟢 ВКЛ" if cfg["ai_autoreply"] else "🔴 ВЫКЛ"
-    ai_ready = "" if GROQ_API_KEY else " (нужен GROQ_API_KEY)"
+    has_any_ai = bool(GROQ_API_KEY or AI_API_KEY or llmf is not None)
+    ai_ready = "" if has_any_ai else " (не задан API-ключ)"
     persona_title = PERSONAS[cfg["ai_persona"]]["title"]
 
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🗑 Уведомления об удалении: {del_status}", callback_data="cfg_toggle_deleted")],
         [InlineKeyboardButton(text=f"✏️ Уведомления об изменении: {edit_status}", callback_data="cfg_toggle_edited")],
-        [InlineKeyboardButton(text=f"🤖 ИИ-автоответчик (Groq): {ai_status}{ai_ready}", callback_data="cfg_toggle_ai")],
+        [InlineKeyboardButton(text=f"🤖 Автоответчик: {ai_status}{ai_ready}", callback_data="cfg_toggle_ai")],
         [InlineKeyboardButton(text=f"🎭 Характер автоответчика: {persona_title}", callback_data="cfg_cycle_persona")],
-        [InlineKeyboardButton(text=f"⏱ Задержка ИИ: {cfg['ai_idle_sec']} сек", callback_data="cfg_cycle_idle")],
+        [InlineKeyboardButton(text=f"⏱ Задержка ответа: {cfg['ai_idle_sec']} сек", callback_data="cfg_cycle_idle")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
     ])
 
@@ -1371,7 +1388,7 @@ async def cmd_start(message: Message):
         cfg = await get_user_settings(owner_id)
         st = evaluate_subscription_from_cfg(owner_id, cfg)
         badge = (
-            "👑 Безлимит" if st["mode"] == "admin"
+            "⭐️ Админ" if st["mode"] == "admin"
             else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
             else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
             else "🔒 Тест истёк (20 ⭐️/мес)"
@@ -1401,7 +1418,7 @@ class UserBuyStates(StatesGroup):
 async def handle_open_buy_ai(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text(
-        "🤖 <b>Покупка запросов ИИ</b>\n\n"
+        "🤖 <b>Покупка запросов</b>\n\n"
         "Тариф: <b>5 ⭐️ за 5 запросов</b> (1 ⭐️ = 1 запрос).\n"
         "Выбери готовый пакет или введи своё количество:",
         reply_markup=build_buy_ai_keyboard(),
@@ -1414,7 +1431,7 @@ async def handle_open_buy_ai(callback: CallbackQuery, state: FSMContext):
 async def handle_buy_ai_custom(callback: CallbackQuery, state: FSMContext):
     await state.set_state(UserBuyStates.waiting_ai_amount)
     await callback.message.edit_text(
-        "✏️ <b>Своё количество запросов ИИ</b>\n\n"
+        "✏️ <b>Своё количество запросов</b>\n\n"
         "Введи целое число запросов (минимум <b>5</b>, курс: <b>5 ⭐️ = 5 запросов</b>):",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="open_buy_ai")]
@@ -1440,11 +1457,11 @@ async def process_custom_ai_amount(message: Message, state: FSMContext):
     await state.clear()
     await bot.send_invoice(
         chat_id=message.from_user.id,
-        title=f"Покупка {amount} ИИ-запросов",
-        description=f"Пакет из {amount} дополнительных запросов к нейросети в чатах (5 ⭐️ за 5 запросов).",
+        title=f"Покупка {amount} запросов",
+        description=f"Пакет из {amount} дополнительных запросов в чатах (5 ⭐️ за 5 запросов).",
         payload=f"ai_quota_{message.from_user.id}_{amount}",
         currency="XTR",
-        prices=[LabeledPrice(label=f"{amount} запросов ИИ", amount=amount)],
+        prices=[LabeledPrice(label=f"{amount} запросов", amount=amount)],
     )
 
 
@@ -1455,11 +1472,11 @@ async def handle_buy_ai_pack(callback: CallbackQuery):
     await callback.answer()
     await bot.send_invoice(
         chat_id=owner_id,
-        title=f"Покупка {amount} ИИ-запросов",
-        description=f"Пакет из {amount} дополнительных запросов к нейросети в чатах (5 ⭐️ за 5 запросов).",
+        title=f"Покупка {amount} запросов",
+        description=f"Пакет из {amount} дополнительных запросов в чатах (5 ⭐️ за 5 запросов).",
         payload=f"ai_quota_{owner_id}_{amount}",
         currency="XTR",
-        prices=[LabeledPrice(label=f"{amount} запросов ИИ", amount=amount)],
+        prices=[LabeledPrice(label=f"{amount} запросов", amount=amount)],
     )
 
 
@@ -1470,7 +1487,7 @@ async def handle_buy_sub_stars(callback: CallbackQuery):
     await bot.send_invoice(
         chat_id=owner_id,
         title="ВИП-подписка на Бизнес-Секретаря (30 дней)",
-        description="Полный доступ ко всем командам, ИИ-автоответчику, слежке за удалёнными сообщениями, стикерам и мини-играм на 30 дней.",
+        description="Полный доступ ко всем командам, автоответчику, слежке за удалёнными сообщениями, стикерам и мини-играм на 30 дней.",
         payload=f"sub_30d_{owner_id}",
         currency="XTR",
         prices=[LabeledPrice(label="ВИП-подписка на 1 месяц", amount=SUB_PRICE_STARS)],
@@ -1504,12 +1521,11 @@ async def handle_successful_payment(message: Message):
         new_total = await grant_ai_quota(owner_id, amount)
         await message.answer(
             f"🎉 <b>Оплата прошла успешно!</b>\n\n"
-            f"Начислено <b>{amount}</b> доп. запросов ИИ.\n"
+            f"Начислено <b>{amount}</b> доп. запросов.\n"
             f"Текущий запас доп. запросов: <b>{new_total} шт.</b>",
             reply_markup=await build_main_menu_keyboard(owner_id, is_connected=is_conn),
             parse_mode="HTML"
         )
-
 
 
 class AdminStates(StatesGroup):
@@ -1595,7 +1611,7 @@ async def handle_admin_callbacks(callback: CallbackQuery, state: FSMContext):
     if data == "adm_quota":
         await state.set_state(AdminStates.waiting_grant_quota)
         await callback.message.edit_text(
-            "🤖 <b>Выдача ИИ-запросов</b>\n\n"
+            "🤖 <b>Выдача запросов</b>\n\n"
             "Отправь <code>ID_пользователя количество</code> через пробел.\n"
             "Пример: <code>123456789 100</code>",
             reply_markup=build_admin_cancel_kb(),
@@ -1663,7 +1679,7 @@ async def process_admin_grant_quota(message: Message, state: FSMContext):
     await state.clear()
     new_total = await grant_ai_quota(target_id, amount)
     await message.answer(
-        f"✅ Пользователю <code>{target_id}</code> начислено <b>{amount}</b> ИИ-запросов.\n"
+        f"✅ Пользователю <code>{target_id}</code> начислено <b>{amount}</b> запросов.\n"
         f"Текущий баланс запросов: <b>{new_total}</b>.",
         reply_markup=build_admin_keyboard(),
         parse_mode="HTML"
@@ -1671,7 +1687,7 @@ async def process_admin_grant_quota(message: Message, state: FSMContext):
     try:
         await bot.send_message(
             chat_id=target_id,
-            text=f"🎁 Администратор начислил тебе <b>{amount}</b> ИИ-запросов! Текущий баланс: <b>{new_total}</b>.",
+            text=f"🎁 Администратор начислил тебе <b>{amount}</b> запросов! Текущий баланс: <b>{new_total}</b>.",
             parse_mode="HTML"
         )
     except Exception:
@@ -1725,7 +1741,7 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         cfg = await get_user_settings(owner_id)
         st = evaluate_subscription_from_cfg(owner_id, cfg)
         badge = (
-            "👑 Безлимит" if st["mode"] == "admin"
+            "⭐️ Админ" if st["mode"] == "admin"
             else f"✅ Подписка ({format_time_left(st['remaining'])})" if st["mode"] == "paid"
             else f"🎁 Тест ({format_time_left(st['remaining'])})" if st["mode"] == "trial"
             else "🔒 Тест истёк (20 ⭐️/мес)"
@@ -1818,8 +1834,8 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         p_title = PERSONAS[cfg["ai_persona"]]["title"]
         await callback.message.edit_text(
             f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
-            f"Характер ИИ: <b>{p_title}</b>\n"
-            f"Задержка ИИ: <b>{cfg['ai_idle_sec']} сек</b>",
+            f"Характер: <b>{p_title}</b>\n"
+            f"Задержка ответа: <b>{cfg['ai_idle_sec']} сек</b>",
             reply_markup=await build_settings_keyboard(owner_id),
             parse_mode="HTML"
         )
@@ -1827,13 +1843,14 @@ async def handle_menu_and_settings(callback: CallbackQuery):
         return
 
     cfg = await get_user_settings(owner_id)
+    has_any_ai = bool(GROQ_API_KEY or AI_API_KEY or llmf is not None)
     if data == "cfg_toggle_deleted":
         await update_user_setting(owner_id, "notify_deleted", 0 if cfg["notify_deleted"] else 1)
     elif data == "cfg_toggle_edited":
         await update_user_setting(owner_id, "notify_edited", 0 if cfg["notify_edited"] else 1)
     elif data == "cfg_toggle_ai":
-        if not GROQ_API_KEY and not cfg["ai_autoreply"]:
-            await callback.answer("⚠️ Задай GROQ_API_KEY в переменных окружения!", show_alert=True)
+        if not has_any_ai and not cfg["ai_autoreply"]:
+            await callback.answer("⚠️ Не задан API-ключ в переменных окружения!", show_alert=True)
             return
         await update_user_setting(owner_id, "ai_autoreply", 0 if cfg["ai_autoreply"] else 1)
     elif data == "cfg_cycle_persona":
@@ -1850,8 +1867,8 @@ async def handle_menu_and_settings(callback: CallbackQuery):
     p_title = PERSONAS[updated["ai_persona"]]["title"]
     await callback.message.edit_text(
         f"⚙️ <b>Настройки профиля и автоответчика</b>\n\n"
-        f"Характер ИИ: <b>{p_title}</b>\n"
-        f"Задержка ИИ: <b>{updated['ai_idle_sec']} сек</b>",
+        f"Характер: <b>{p_title}</b>\n"
+        f"Задержка ответа: <b>{updated['ai_idle_sec']} сек</b>",
         reply_markup=await build_settings_keyboard(owner_id),
         parse_mode="HTML"
     )
@@ -1883,31 +1900,22 @@ async def send_business_reply(message: Message, text: str, parse_mode: str | Non
 
 
 _FONT_ALPHABETS = [
-    # Bold
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
      "𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙𝐚𝐛𝐜𝐝𝐞𝐟𝐠𝐡𝐢𝐣𝐤𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗"),
-    # Italic
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
      "𝐴𝐵𝐶𝐷𝐸𝐹𝐺𝐻𝐼𝐽𝐾𝐿𝑀𝑁𝑂𝑃𝑄𝑅𝑆𝑇𝑈𝑉𝑊𝑋𝑌𝑍𝑎𝑏𝑐𝑑𝑒𝑓𝑔ℎ𝑖𝑗𝑘𝑙𝑚𝑛𝑜𝑝𝑞𝑟𝑠𝑡𝑢𝑣𝑤𝑥𝑦𝑧"),
-    # Bold Italic
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
      "𝑨𝑩𝑪𝑫𝑬𝑭𝑮𝑯𝑰𝑱𝑲𝑳𝑴𝑵𝑶𝑷𝑸𝑹𝑺𝑻𝑼𝑽𝑾𝑿𝒀𝒁𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝒍𝒎𝒏𝒐𝒑𝒒𝒓𝒔𝒕𝒖𝒗𝒘𝒙𝒚𝒛"),
-    # Script / Calligraphic
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
      "𝒜ℬ𝒞𝒟ℰℱ𝒢ℋℐ𝒥𝒦ℒℳ𝒩𝒪𝒫𝒬ℛ𝒮𝒯𝒰𝒱𝒲𝒳𝒴𝒵𝒶𝒷𝒸𝒹ℯ𝒻ℊ𝒽𝒾𝒿𝓀𝓁𝓂𝓃ℴ𝓅𝓆𝓇𝓈𝓉𝓊𝓋𝓌𝓍𝓎𝓏"),
-    # Bold Script
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
      "𝓐𝓑𝓒𝓓𝓔𝓕𝓖𝓗𝓘𝓙𝓚𝓛𝓜𝓝𝓞𝓟𝓠𝓡𝓢𝓣𝓤𝓥𝓦𝓧𝓨𝓩𝓪𝓫𝓬𝓭𝓮𝓯𝓰𝓱𝓲𝓳𝓴𝓵𝓶𝓷𝓸𝓹𝓺𝓻𝓼𝓽𝓾𝓿𝔀𝔁𝔂𝔃"),
-    # Fraktur / Gothic
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
      "𝔄𝔅ℭ𝔇𝔈𝔉𝔊ℌℑ𝔍𝔎𝔏𝔐𝔑𝔒𝔓𝔔ℜ𝔖𝔗𝔘𝔙𝔚𝔛𝔜ℨ𝔞𝔟𝔠𝔡𝔢𝔣𝔤𝔥𝔦𝔧𝔨𝔩𝔪𝔫𝔬𝔭𝔮𝔯𝔰𝔱𝔲𝔳𝔴𝔵𝔶𝔷"),
-    # Double-struck
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
      "𝔸𝔹ℂ𝔻𝔼𝔽𝔾ℍ𝕀𝕁𝕂𝕃𝕄ℕ𝕆ℙℚℝ𝕊𝕋𝕌𝕍𝕎𝕏𝕐ℤ𝕒𝕓𝕔𝕕𝕖𝕗𝕘𝕙𝕚𝕛𝕜𝕝𝕞𝕟𝕠𝕡𝕢𝕣𝕤𝕥𝕦𝕧𝕨𝕩𝕪𝕫𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡"),
-    # Monospace
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
      "𝙰𝙱𝙲𝙳𝙴𝙵𝙶𝙷𝙸𝙹𝙺𝙻𝙼𝙽𝙾𝙿𝚀𝚁𝚂𝚃𝚄𝚅𝚆𝚇𝚈𝚉𝚊𝚋𝚌𝚍𝚎𝚏𝚐𝚑𝚒𝚓𝚔𝚕𝚖𝚗𝚘𝚙𝚚𝚛𝚜𝚝𝚞𝚟𝚠𝚡𝚢𝚣𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿"),
-    # Small Caps / Circled
     ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
      "ⒶⒷⒸⒹⒺⒻⒼⒽⒾⒿⓀⓁⓂⓃⓄⓅⓆⓇⓈⓉⓊⓋⓌⓍⓎⓏⓐⓑⓒⓓⓔⓕⓖⓗⓘⓙⓚⓛⓜⓝⓞⓟⓠⓡⓢⓣⓤⓥⓦⓧⓨⓩ"),
 ]
@@ -1918,12 +1926,6 @@ _RU_TO_LAT_LOOKALIKE = str.maketrans(
     "АВЕКМНОРСТУХавекмнорстух",
     "ABEKMHOPCTYXabekmnopctyx"
 )
-
-
-def _stylize_font_frame(text: str, frame_idx: int) -> str:
-    table = _FONT_TABLES[frame_idx % len(_FONT_TABLES)]
-    mapped = text.translate(_RU_TO_LAT_LOOKALIKE).translate(table)
-    return mapped
 
 
 async def run_typing_animation(message: Message, mode: str, target_text: str):
@@ -2096,7 +2098,6 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
             await safe_edit_text(msg, f"🐍 <b>{safe_target}</b>", parse_mode="HTML")
 
         elif mode == "font":
-            # Без названий шрифтов: меняем по 1 букве на свой шрифт за короткое число шагов
             mapped_base = target_text.translate(_RU_TO_LAT_LOOKALIKE)
             char_tables = [
                 _FONT_TABLES[0],
@@ -2121,7 +2122,6 @@ async def run_typing_animation(message: Message, mode: str, target_text: str):
             await safe_edit_text(msg, f"✨ <b>{safe_target}</b>", parse_mode="HTML")
 
         elif mode == "neon":
-            # Короткая неоновая рамка (3 кубика), чтобы не переносилась на 2 строку на мобильном
             gems = ["💎", "🔮", "⚡", "🔥", "✨", "🌟"]
             bars = [
                 "🟥🟧🟨",
@@ -2488,7 +2488,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 await send_business_reply(message, "❌ Напиши вопрос после команды: <code>.ai сколько цифр в числе пи?</code>", parse_mode="HTML")
                 return
             if not await consume_ai_quota(owner_id):
-                await send_business_reply(message, "⚠️ Дневной лимит (6 запросов) и доп. пакет исчерпаны. Докупить запросы можно в боте: /tariffs", parse_mode="HTML")
+                await send_business_reply(message, "⚠️ Дневной лимит запросов и доп. пакет исчерпаны. Докупить запросы можно в боте: /tariffs", parse_mode="HTML")
                 return
 
             wait_msg = await send_business_reply(message, "🧠 <i>Думаю над ответом •</i>", parse_mode="HTML")
@@ -2525,20 +2525,21 @@ async def handle_business_message(message: Message, bot: Bot):
         elif text_lower.startswith(".autoreply"):
             parts = text_lower.split(maxsplit=1)
             arg = parts[1].strip() if len(parts) > 1 else ""
+            has_any_ai = bool(GROQ_API_KEY or AI_API_KEY or llmf is not None)
             if arg in ("on", "вкл", "1"):
-                if not GROQ_API_KEY:
-                    await send_business_reply(message, "⚠️ Не задан <code>GROQ_API_KEY</code> для автоответчика.", parse_mode="HTML")
+                if not has_any_ai:
+                    await send_business_reply(message, "⚠️ Не задан API-ключ для автоответчика.", parse_mode="HTML")
                     return
                 await update_user_setting(owner_id, "ai_autoreply", 1)
-                await send_business_reply(message, "🤖 ИИ-автоответчик (Groq) в ЛС <b>включён</b>.", parse_mode="HTML")
+                await send_business_reply(message, "🤖 Автоответчик в ЛС <b>включён</b>.", parse_mode="HTML")
             elif arg in ("off", "выкл", "0"):
                 await update_user_setting(owner_id, "ai_autoreply", 0)
-                await send_business_reply(message, "🔴 ИИ-автоответчик в ЛС <b>выключен</b>.", parse_mode="HTML")
+                await send_business_reply(message, "🔴 Автоответчик в ЛС <b>выключен</b>.", parse_mode="HTML")
             else:
                 st = "включён 🟢" if cfg["ai_autoreply"] else "выключен 🔴"
                 await send_business_reply(
                     message,
-                    f"🤖 Статус ИИ-автоответчика (Groq): <b>{st}</b>\n"
+                    f"🤖 Статус автоответчика: <b>{st}</b>\n"
                     f"Управление: <code>.autoreply on</code> или <code>.autoreply off</code>",
                     parse_mode="HTML"
                 )
@@ -2670,7 +2671,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 f"├ Таймер автоудаления: <b>{format_duration(cur_ttl)}</b>\n"
                 f"├ Заметок в чате: <b>{notes_cnt}</b>\n"
                 f"├ Мут чата: <b>{muted_st}</b>\n"
-                f"├ ИИ-автоответчик: <b>{ai_st}</b>\n"
+                f"├ Автоответчик: <b>{ai_st}</b>\n"
                 f"└ AFK: <b>{'вкл' if afk_st['is_afk'] else 'выкл'}</b>",
                 parse_mode="HTML"
             )
@@ -2926,17 +2927,14 @@ async def handle_business_message(message: Message, bot: Bot):
             parse_mode="HTML"
         )
 
-    if user_id != owner_id and text and cfg["ai_autoreply"] and GROQ_API_KEY:
+    if user_id != owner_id and text and cfg["ai_autoreply"]:
         idle_sec = max(0, int(cfg["ai_idle_sec"]))
-        if (owner_id, chat_id) not in last_owner_seen:
-            last_owner_seen[(owner_id, chat_id)] = now_ts
-        if owner_id not in last_owner_seen:
-            last_owner_seen[owner_id] = now_ts
-
-        idle_in_chat = now_ts - last_owner_seen[(owner_id, chat_id)]
+        last_seen_chat = last_owner_seen.get((owner_id, chat_id), last_owner_seen.get(owner_id, 0.0))
+        idle_in_chat = (now_ts - last_seen_chat) if last_seen_chat > 0 else float(idle_sec)
         since_last_ai = now_ts - last_ai_reply_ts.get((owner_id, chat_id), 0.0)
+        min_gap = max(3, min(idle_sec, 10)) if idle_sec > 0 else 3
 
-        can_reply = (idle_sec == 0) or (idle_in_chat >= idle_sec and since_last_ai >= idle_sec)
+        can_reply = (idle_sec == 0) or (idle_in_chat >= idle_sec and since_last_ai >= min_gap)
         if can_reply:
             if await consume_ai_quota(owner_id):
                 last_ai_reply_ts[(owner_id, chat_id)] = now_ts
