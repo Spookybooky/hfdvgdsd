@@ -231,7 +231,7 @@ COMMAND_CATEGORIES = {
             "gdz": {
                 "btn": "📚 Поиск ГДЗ",
                 "syntax": ".gdz [предмет], [класс], [номер задания]",
-                "desc": "Ищет готовое домашнее задание через gdzapi или gdz-raketa.ru.",
+                "desc": "Ищет готовое домашнее задание на gdz.top и reshak.ru.",
                 "example": ".gdz алгебра, 8, 125"
             },
             "autoreply": {
@@ -1388,8 +1388,6 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
     # Чистим текст от мусора сайтов ГДЗ
     junk_phrases = (
         "готовые домашние задания",
-        "гдз-ракета",
-        "gdz-raketa",
         "gdz.top",
         "выберите номер",
         "поделиться",
@@ -1581,8 +1579,8 @@ async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | 
 
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            # Сначала пробуем gdz.top, затем gdz-raketa.ru как запасной источник
-            for dom in ("gdz.top", "gdz-raketa.ru"):
+            # Сначала пробуем gdz.top, затем reshak.ru как запасной источник
+            for dom in ("gdz.top", "reshak.ru"):
                 res = await _scrape_gdz_domain(session, dom, subject, grade, task_num)
                 if res:
                     return res
