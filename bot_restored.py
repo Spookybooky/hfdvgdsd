@@ -231,7 +231,7 @@ COMMAND_CATEGORIES = {
             "gdz": {
                 "btn": "📚 Поиск ГДЗ",
                 "syntax": ".gdz [предмет], [класс], [номер задания]",
-                "desc": "Ищет готовое домашнее задание",
+                "desc": "Ищет готовое домашнее задание на gdz.top и reshak.ru.",
                 "example": ".gdz алгебра, 8, 125"
             },
             "autoreply": {
@@ -1216,22 +1216,225 @@ except ImportError:
     _gdzapi_mod = None
 
 
-def _parse_gdz_query(raw: str) -> tuple[str, str, str] | None:
+gdz_sessions: dict[str, dict] = {}
+
+
+def _parse_gdz_query(raw: str) -> dict:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if len(parts) < 3:
-        parts = [p.strip() for p in raw.split() if p.strip()]
-        if len(parts) >= 3:
-            subject = " ".join(parts[:-2])
-            grade = parts[-2]
-            task_num = parts[-1]
-        else:
-            return None
+        tokens = [t.strip() for t in raw.split() if t.strip()]
+        if len(tokens) < 3:
+            return {"valid": False}
+        subject = " ".join(tokens[:-2])
+        grade = tokens[-2]
+        task_num = tokens[-1]
     else:
         subject = parts[0]
         grade = parts[1]
         task_num = ", ".join(parts[2:])
-    grade_clean = re.sub(r"[^0-9]", "", grade) or grade
-    return subject.strip(), grade_clean.strip(), task_num.strip()
+
+    grade_clean = re.sub(r"[^0-9]", "", grade) or grade.strip()
+    return {
+        "valid": bool(subject.strip() and grade_clean.strip() and task_num.strip()),
+        "subject": subject.strip(),
+        "grade": grade_clean.strip(),
+        "task_num": task_num.strip(),
+    }
+
+
+def _extract_book_meta(url: str, label: str) -> tuple[str, str]:
+    """Возвращает (красивое_название_кнопки, автор_ключ)."""
+    low = f"{url} {label}".lower()
+    known_authors = [
+        ("merzlyak", "мерзляк", "Мерзляк"),
+        ("makarychev", "макарычев", "Макарычев"),
+        ("mordkovich", "мордкович", "Мордкович"),
+        ("kolyagin", "колягин", "Колягин"),
+        ("atanasyan", "атанасян", "Атанасян"),
+        ("pogorelov", "погорелов", "Погорелов"),
+        ("vilenkin", "виленкин", "Виленкин"),
+        ("dorofeev", "дорофеев", "Дорофеев"),
+        ("nikolsk", "никольск", "Никольский"),
+        ("ladyzhensk", "ладыженск", "Ладыженская"),
+        ("baranov", "баранов", "Баранов"),
+        ("razumovsk", "разумовск", "Разумовская"),
+        ("rybchenk", "рыбченк", "Рыбченкова"),
+        ("peryshkin", "перышкин", "Пёрышкин"),
+        ("peryshkin", "пёрышкин", "Пёрышкин"),
+        ("lukashik", "лукашик", "Лукашик"),
+        ("gendenshtein", "генденштейн", "Генденштейн"),
+        ("kasyanov", "касьянов", "Касьянов"),
+        ("myakishev", "мякишев", "Мякишев"),
+        ("gabrielyan", "габриелян", "Габриелян"),
+        ("rudzitis", "рудзитис", "Рудзитис"),
+        ("kuzovlev", "кузовлев", "Кузовлев"),
+        ("biboletova", "биболетова", "Биболетова"),
+        ("vaulina", "ваулина", "Spotlight (Ваулина)"),
+        ("spotlight", "spotlight", "Spotlight"),
+        ("afanasyeva", "афанасьева", "Афанасьева"),
+        ("vereshchagina", "верещагина", "Верещагина"),
+        ("komarova", "комарова", "Комарова"),
+        ("pasechnik", "пасечник", "Пасечник"),
+        ("ponomareva", "пономарева", "Пономарёва"),
+        ("bogolyubov", "боголюбов", "Боголюбов"),
+        ("arsentyev", "арсентьев", "Арсентьев"),
+        ("torkunov", "торкунов", "Торкунов"),
+        ("medinsk", "мединск", "Мединский"),
+        ("alekseev", "алексеев", "Алексеев"),
+        ("klimanova", "климанова", "Климанова"),
+        ("kanakina", "канакина", "Канакина"),
+        ("moro", "моро", "Моро"),
+        ("peterson", "петерсон", "Петерсон"),
+        ("bosova", "босова", "Босова"),
+        ("semakin", "семакин", "Семакин"),
+        ("polyakov", "поляков", "Поляков"),
+        ("korovina", "коровина", "Коровина"),
+    ]
+    author_title = ""
+    author_key = ""
+    for lat, rus, disp in known_authors:
+        if lat in low or rus in low:
+            author_title = disp
+            author_key = lat
+            break
+
+    clean_lbl = re.sub(r"\s+", " ", label).strip()
+    if not author_title:
+        if clean_lbl and len(clean_lbl) > 2:
+            author_title = clean_lbl[:24]
+        else:
+            slug_part = url.rstrip("/").split("/")[-1]
+            author_title = slug_part[:24] or "Учебник"
+
+    part_tag = ""
+    if re.search(r"(?:chast|part|ch)[-_]?1(?:[^0-9]|$)|часть\s*1|ч\.?\s*1", low):
+        part_tag = " · ч.1"
+    elif re.search(r"(?:chast|part|ch)[-_]?2(?:[^0-9]|$)|часть\s*2|ч\.?\s*2", low):
+        part_tag = " · ч.2"
+
+    year_m = re.search(r"\b(201[5-9]|202[0-6])\b", low)
+    year_tag = f" ({year_m.group(1)})" if year_m else ""
+
+    btn_label = f"{author_title}{part_tag}{year_tag}"
+    return btn_label[:34], author_key
+
+
+async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
+    """Собирает список подходящих учебников/решебников для выбора по инлайн-кнопкам."""
+    slugs = _subject_to_slugs(subject)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    timeout = aiohttp.ClientTimeout(total=18, connect=7)
+    found: dict[str, dict] = {}
+    other_grades = [str(g) for g in range(1, 12) if str(g) != grade]
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for domain in ("gdz.top", "reshak.ru"):
+                for sl in slugs:
+                    for section_url in (
+                        f"https://{domain}/{sl}/{grade}-klass/",
+                        f"https://{domain}/{grade}-klass/{sl}/",
+                        f"https://{domain}/gdz/{grade}-klass/{sl}/",
+                        f"https://{domain}/{sl}-{grade}-klass/",
+                    ):
+                        try:
+                            async with session.get(section_url) as resp:
+                                if resp.status != 200:
+                                    continue
+                                s_html = await resp.text(errors="ignore")
+                                anchors = re.findall(
+                                    rf'<a[^>]+href=["\'](https?://(?:www\.)?{re.escape(domain)}/[^"\'#\s]+|/[^"\'#\s]+)["\'][^>]*>(.*?)</a>',
+                                    s_html,
+                                    re.IGNORECASE | re.DOTALL,
+                                )
+                                for lnk, raw_lbl in anchors:
+                                    full_lnk = html_lib.unescape(lnk if lnk.startswith("http") else f"https://{domain}{lnk}")
+                                    low_l = full_lnk.lower()
+                                    if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg", ".webp", "#")):
+                                        continue
+                                    if full_lnk.rstrip("/") == section_url.rstrip("/"):
+                                        continue
+                                    if any(re.search(rf"(?:^|[^0-9]){og}[-_]?klass", low_l) for og in other_grades):
+                                        continue
+                                    has_grade = bool(re.search(rf"(?:^|[^0-9]){re.escape(grade)}[-_]?klass", low_l))
+                                    has_slug = any(s in low_l for s in slugs if s)
+                                    if not (has_grade and has_slug):
+                                        continue
+
+                                    clean_lbl = html_lib.unescape(re.sub(r"<[^>]+>", " ", raw_lbl))
+                                    clean_lbl = re.sub(r"\s+", " ", clean_lbl).strip()
+                                    if len(clean_lbl) > 80:
+                                        continue
+                                    btn_label, _ = _extract_book_meta(full_lnk, clean_lbl)
+                                    if full_lnk not in found:
+                                        found[full_lnk] = {
+                                            "url": full_lnk,
+                                            "domain": domain,
+                                            "label": btn_label,
+                                        }
+                        except Exception:
+                            continue
+                if len(found) >= 6:
+                    break
+    except Exception as e:
+        logging.warning(f"Ошибка поиска списка учебников ГДЗ: {e}")
+
+    unique_books: list[dict] = []
+    seen_labels: set[str] = set()
+    for item in found.values():
+        key = item["label"].lower()
+        if key not in seen_labels:
+            seen_labels.add(key)
+            unique_books.append(item)
+    return unique_books[:8]
+
+
+def _build_gdz_picker_keyboard(
+    sess_id: str,
+    part: str = "1",
+    year: str = "2023",
+    books: list[dict] | None = None,
+) -> InlineKeyboardMarkup:
+    books = books or []
+    rows: list[list[InlineKeyboardButton]] = []
+
+    p1_txt = "✅ Часть 1" if part == "1" else "Часть 1"
+    p2_txt = "✅ Часть 2" if part == "2" else "Часть 2"
+    rows.append([
+        InlineKeyboardButton(text=p1_txt, callback_data=f"gdz_p_{sess_id}_1"),
+        InlineKeyboardButton(text=p2_txt, callback_data=f"gdz_p_{sess_id}_2"),
+    ])
+
+    years = ["2019", "2021", "2023", "2024"]
+    rows.append([
+        InlineKeyboardButton(
+            text=(f"✅ {y}" if year == y else y),
+            callback_data=f"gdz_y_{sess_id}_{y}"
+        )
+        for y in years
+    ])
+
+    for i in range(0, len(books), 2):
+        pair = []
+        for idx in range(i, min(i + 2, len(books))):
+            pair.append(InlineKeyboardButton(
+                text=f"📘 {books[idx]['label']}",
+                callback_data=f"gdz_b_{sess_id}_{idx}"
+            ))
+        rows.append(pair)
+
+    rows.append([
+        InlineKeyboardButton(text="🔍 Найти по выбранному", callback_data=f"gdz_go_{sess_id}"),
+        InlineKeyboardButton(text="❌ Закрыть", callback_data=f"gdz_x_{sess_id}"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _search_gdzapi_sync(subject: str, grade: str, task_num: str) -> str | None:
@@ -1318,7 +1521,6 @@ def _subject_to_slugs(subject: str) -> list[str]:
 
 
 def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, domain: str = "gdz.top") -> tuple[str, list[str]]:
-    # Вырезаем скрипты, стили, шапки, футеры, сайдбары и рекламные виджеты
     cleaned_html = re.sub(r"<script\b[^>]*>.*?</script>", " ", t_html, flags=re.IGNORECASE | re.DOTALL)
     cleaned_html = re.sub(r"<style\b[^>]*>.*?</style>", " ", cleaned_html, flags=re.IGNORECASE | re.DOTALL)
     cleaned_html = re.sub(
@@ -1341,7 +1543,6 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
     )
     scope_html = main_match.group(1) if main_match else cleaned_html
 
-    # Извлекаем картинки именно из области решения
     img_tags = re.findall(r"<img\b[^>]*>", scope_html, re.IGNORECASE)
     bad_tokens = (
         "logo", "icon", "avatar", "banner", "favicon", "emoji",
@@ -1385,46 +1586,19 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
     scored_imgs.sort(key=lambda x: x[0], reverse=True)
     images = [u for _, u in scored_imgs[:3]]
 
-    # Чистим текст от мусора сайтов ГДЗ
     junk_phrases = (
-        "готовые домашние задания",
-        "gdz.top",
-        "выберите номер",
-        "поделиться",
-        "навигация по записям",
-        "оставить комментарий",
-        "вопрос — ответ",
-        "авторы:",
-        "издательство:",
-        "материал подготовила",
-        "преподаватель по математике",
-        "конец страницы",
-        "информация на этой странице была полезной",
-        "голосов",
-        "нашли ошибку на сайте",
-        "сообщить об ошибке",
-        "с подпиской рекламы не будет",
-        "подключить",
-        "поделитесь ответами с друзьями",
-        "вам может быть интересно",
-        "заполните форму",
-        "отличается задание",
-        "в задании есть ошибка",
-        "неполный ответ",
-        "комментарий:",
-        "нажимая «отправить»",
-        "согласие на обработку персональных данных",
-        "политикой в отношении обработки",
-        "для выполнения действия войдите на сайт",
-        "премиум подписка в подарок",
-        "получить подписку",
-        "войдите удобным способом",
-        "ваши данные в безопасности",
-        "window.yacontextcb",
-        "vk.widgets.comments",
-        "function()",
-        "settimeout(",
-        "setinterval(",
+        "готовые домашние задания", "gdz.top", "выберите номер", "поделиться",
+        "навигация по записям", "оставить комментарий", "вопрос — ответ",
+        "авторы:", "издательство:", "материал подготовила", "преподаватель по математике",
+        "конец страницы", "информация на этой странице была полезной", "голосов",
+        "нашли ошибку на сайте", "сообщить об ошибке", "с подпиской рекламы не будет",
+        "подключить", "поделитесь ответами с друзьями", "вам может быть интересно",
+        "заполните форму", "отличается задание", "в задании есть ошибка",
+        "неполный ответ", "комментарий:", "нажимая «отправить»",
+        "согласие на обработку персональных данных", "политикой в отношении обработки",
+        "для выполнения действия войдите на сайт", "премиум подписка в подарок",
+        "получить подписку", "войдите удобным способом", "ваши данные в безопасности",
+        "window.yacontextcb", "vk.widgets.comments", "function()", "settimeout(", "setinterval(",
     )
 
     text_blocks = re.findall(
@@ -1458,71 +1632,23 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
     return solution_text, images
 
 
-async def _scrape_gdz_domain(session: aiohttp.ClientSession, domain: str, subject: str, grade: str, task_num: str) -> dict | None:
-    slugs = _subject_to_slugs(subject)
+async def _fetch_task_from_book_url(
+    session: aiohttp.ClientSession,
+    book_url: str,
+    domain: str,
+    task_num: str,
+    part: str | None = None,
+) -> dict | None:
     task_digits = re.sub(r"[^0-9a-zA-Zа-яА-Я_-]", "", task_num)
-    candidate_books: list[str] = []
+    urls_to_try = [book_url]
+    if part:
+        base_b = book_url.rstrip("/")
+        urls_to_try.insert(0, f"{base_b}/chast-{part}/")
+        urls_to_try.insert(1, f"{base_b}/part-{part}/")
 
-    for sl in slugs:
-        for section_url in (
-            f"https://{domain}/{sl}/{grade}-klass/",
-            f"https://{domain}/{grade}-klass/{sl}/",
-            f"https://{domain}/gdz/{grade}-klass/{sl}/",
-            f"https://{domain}/{sl}-{grade}-klass/",
-        ):
-            try:
-                async with session.get(section_url) as resp:
-                    if resp.status != 200:
-                        continue
-                    s_html = await resp.text(errors="ignore")
-                    links = re.findall(
-                        rf'href=["\'](https?://(?:www\.)?{re.escape(domain)}/[^"\'#\s]+|/[^"\'#\s]+)["\']',
-                        s_html,
-                        re.IGNORECASE,
-                    )
-                    for lnk in links:
-                        full_lnk = lnk if lnk.startswith("http") else f"https://{domain}{lnk}"
-                        low_l = full_lnk.lower()
-                        if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg", "#")):
-                            continue
-                        if (sl in low_l or f"{grade}-klass" in low_l or grade in low_l) and full_lnk.rstrip("/") != section_url.rstrip("/"):
-                            if full_lnk not in candidate_books:
-                                candidate_books.append(full_lnk)
-            except Exception:
-                continue
-
-    if not candidate_books:
-        search_q = f"{subject} {grade} класс"
-        for base_u, params in (
-            (f"https://{domain}/", {"s": search_q}),
-            (f"https://{domain}/index.php", {"do": "search", "subaction": "search", "story": search_q}),
-        ):
-            try:
-                async with session.get(base_u, params=params) as resp:
-                    if resp.status != 200:
-                        continue
-                    p_html = await resp.text(errors="ignore")
-                    links = re.findall(
-                        rf'href=["\'](https?://(?:www\.)?{re.escape(domain)}/[^"\'#\s]+|/[^"\'#\s]+)["\']',
-                        p_html,
-                        re.IGNORECASE,
-                    )
-                    for lnk in links:
-                        full_lnk = lnk if lnk.startswith("http") else f"https://{domain}{lnk}"
-                        low_l = full_lnk.lower()
-                        if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg")):
-                            continue
-                        if any(sl in low_l for sl in slugs) or f"{grade}-klass" in low_l:
-                            if full_lnk not in candidate_books:
-                                candidate_books.append(full_lnk)
-                    if candidate_books:
-                        break
-            except Exception:
-                continue
-
-    for book_url in candidate_books[:8]:
+    for b_url in urls_to_try:
         try:
-            async with session.get(book_url) as b_resp:
+            async with session.get(b_url) as b_resp:
                 if b_resp.status != 200:
                     continue
                 b_html = await b_resp.text(errors="ignore")
@@ -1532,16 +1658,21 @@ async def _scrape_gdz_domain(session: aiohttp.ClientSession, domain: str, subjec
                     re.IGNORECASE,
                 )
                 t_matches = task_href_re.findall(b_html)
-                if not t_matches:
+                if not t_matches and task_digits:
+                    bound_pat = rf"(?<![0-9]){re.escape(task_digits)}(?![0-9])" if task_digits.isdigit() else re.escape(task_digits)
                     slug_href_re = re.compile(
-                        rf'href=["\']([^"\']*?(?:nomer|zadanie|uprazhnenie|task|num|/)?[-_]?{re.escape(task_digits)}/?)["\']',
+                        rf'href=["\']([^"\']*?(?:nomer|zadanie|uprazhnenie|task|num|otvet|/)?[-_=]?{bound_pat}(?:[/?&#]|$))["\']',
                         re.IGNORECASE,
                     )
                     t_matches = slug_href_re.findall(b_html)
 
                 target_urls: list[str] = []
                 for tm in t_matches:
-                    t_full = tm if tm.startswith("http") else f"https://{domain}{tm}"
+                    t_full = html_lib.unescape(tm if tm.startswith("http") else f"https://{domain}{tm}")
+                    if part:
+                        other_p = "2" if part == "1" else "1"
+                        if re.search(rf"(?:chast|part|ch)[-_]?{other_p}(?:[^0-9]|$)", t_full.lower()):
+                            continue
                     if t_full not in target_urls:
                         target_urls.append(t_full)
 
@@ -1553,20 +1684,23 @@ async def _scrape_gdz_domain(session: aiohttp.ClientSession, domain: str, subjec
                             t_html = await t_resp.text(errors="ignore")
                             sol_text, sol_imgs = _extract_task_solution_from_html(t_html, t_url, task_num, domain=domain)
                             if sol_text or sol_imgs:
-                                return {"text": sol_text, "images": sol_imgs}
+                                return {"text": sol_text, "images": sol_imgs, "source_url": t_url, "domain": domain}
                     except Exception:
                         continue
         except Exception:
             continue
-
     return None
 
 
-async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | None:
-    api_ans = await asyncio.to_thread(_search_gdzapi_sync, subject, grade, task_num)
-    if api_ans and not api_ans.startswith("http"):
-        return {"text": api_ans, "images": []}
-
+async def fetch_gdz_solution(
+    subject: str,
+    grade: str,
+    task_num: str,
+    part: str | None = None,
+    year: str | None = None,
+    book_url: str | None = None,
+    books_pool: list[dict] | None = None,
+) -> dict | None:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1579,16 +1713,34 @@ async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | 
 
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            # Сначала пробуем gdz.top, затем reshak.ru как запасной источник
-            for dom in ("gdz.top", "reshak.ru"):
-                res = await _scrape_gdz_domain(session, dom, subject, grade, task_num)
+            if book_url:
+                dom = "reshak.ru" if "reshak.ru" in book_url else "gdz.top"
+                res = await _fetch_task_from_book_url(session, book_url, dom, task_num, part=part)
+                if res:
+                    return res
+
+            pool = list(books_pool or [])
+            if not pool:
+                pool = await discover_gdz_books(subject, grade)
+
+            def _rank(b: dict) -> int:
+                sc = 0
+                low = f"{b.get('url', '')} {b.get('label', '')}".lower()
+                if part and f"ч.{part}" in low:
+                    sc += 20
+                if year and year in low:
+                    sc += 15
+                return sc
+
+            pool.sort(key=_rank, reverse=True)
+            for b in pool[:6]:
+                res = await _fetch_task_from_book_url(session, b["url"], b["domain"], task_num, part=part)
                 if res:
                     return res
     except Exception as e:
         logging.warning(f"Ошибка парсинга ГДЗ: {e}")
 
     return None
-
 
 async def ask_ai_direct(question: str) -> str | None:
     messages = [
@@ -2932,48 +3084,57 @@ async def handle_business_message(message: Message, bot: Bot):
 
         elif text_lower.startswith(".gdz"):
             raw_gdz = text[4:].strip()
-            parsed_gdz = _parse_gdz_query(raw_gdz) if raw_gdz else None
-            if not parsed_gdz:
+            parsed_gdz = _parse_gdz_query(raw_gdz) if raw_gdz else {"valid": False}
+            if not parsed_gdz.get("valid"):
                 await send_business_reply(
                     message,
-                    "❌ Формат: <code>.gdz предмет, класс, номер задания</code>\n"
-                    "Пример: <code>.gdz алгебра, 8, 125</code>",
+                    "❌ Формат: <code>.gdz предмет, класс, номер</code>\n"
+                    "Пример: <code>.gdz алгебра, 7, 279</code>",
                     parse_mode="HTML"
                 )
                 return
 
-            subj, grade, task_num = parsed_gdz
+            subj = parsed_gdz["subject"]
+            grade = parsed_gdz["grade"]
+            task_num = parsed_gdz["task_num"]
+
             wait_gdz = await send_business_reply(
                 message,
-                f"📚 <i>Ищу ГДЗ: {escape_html(subj)}, {escape_html(grade)} класс, №{escape_html(task_num)}...</i>",
+                f"📚 <i>Подбираю учебники: {escape_html(subj)}, {escape_html(grade)} класс, №{escape_html(task_num)}...</i>",
                 parse_mode="HTML"
             )
-            solution = await fetch_gdz_solution(subj, grade, task_num)
-            if not solution:
-                await safe_edit_text(wait_gdz, "Не найдено")
-                return
+            books = await discover_gdz_books(subj, grade)
+            sess_id = hashlib.md5(f"{owner_id}:{chat_id}:{now_ts}:{random.random()}".encode()).hexdigest()[:10]
+            gdz_sessions[sess_id] = {
+                "owner_id": owner_id,
+                "conn_id": conn_id,
+                "chat_id": chat_id,
+                "subject": subj,
+                "grade": grade,
+                "task_num": task_num,
+                "part": "1",
+                "year": "2023",
+                "books": books,
+            }
+            if len(gdz_sessions) > 100:
+                oldest_key = next(iter(gdz_sessions))
+                gdz_sessions.pop(oldest_key, None)
 
-            ans_text = (solution.get("text") or "").strip()
-            ans_imgs = solution.get("images") or []
-
-            header = f"📚 <b>ГДЗ — {escape_html(subj.capitalize())}, {escape_html(grade)} класс, №{escape_html(task_num)}</b>"
-            sent_any_photo = False
-            for img_url in ans_imgs:
-                try:
-                    ph_msg = await message.answer_photo(img_url)
-                    mark_bot_touched(ph_msg.business_connection_id, ph_msg.message_id)
-                    sent_any_photo = True
-                except Exception as e:
-                    logging.warning(f"Не удалось отправить фото ГДЗ ({img_url}): {e}")
-
-            if sent_any_photo and not ans_text:
-                await safe_edit_text(wait_gdz, f"{header}\n🖼 <i>Ответ отправлен картинкой выше.</i>", parse_mode="HTML")
-            elif ans_text:
-                await safe_edit_text(wait_gdz, f"{header}\n\n{escape_html(ans_text)}", parse_mode="HTML")
-            elif sent_any_photo:
-                await safe_edit_text(wait_gdz, f"{header}\n🖼 <i>Решение прикреплено выше.</i>", parse_mode="HTML")
-            else:
-                await safe_edit_text(wait_gdz, "Не найдено")
+            kb = _build_gdz_picker_keyboard(sess_id, part="1", year="2023", books=books)
+            hint_books = (
+                f"Найдено учебников: <b>{len(books)}</b>. Нажми на нужного автора или выбери часть и год:"
+                if books else "Выбери часть учебника, год и нажми «Найти»:"
+            )
+            mark_bot_touched(wait_gdz.business_connection_id, wait_gdz.message_id)
+            try:
+                await wait_gdz.edit_text(
+                    f"📚 <b>ГДЗ — {escape_html(subj.capitalize())}, {escape_html(grade)} класс, №{escape_html(task_num)}</b>\n\n"
+                    f"{hint_books}",
+                    reply_markup=kb,
+                    parse_mode="HTML"
+                )
+            except Exception as e:
+                logging.warning(f"Не удалось показать кнопки ГДЗ: {e}")
             return
 
         elif text_lower.startswith(".autoreply"):
@@ -3395,6 +3556,135 @@ async def handle_business_message(message: Message, bot: Bot):
                 if ai_reply:
                     p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
                     await send_business_reply(message, f"{p_icon} {ai_reply}")
+
+
+@router.callback_query(F.data.startswith("gdz_"))
+async def handle_gdz_callbacks(callback: CallbackQuery):
+    try:
+        parts = callback.data.split("_")
+        if len(parts) < 3:
+            await callback.answer()
+            return
+        action = parts[1]
+        sess_id = parts[2]
+        sess = gdz_sessions.get(sess_id)
+        if not sess:
+            await callback.answer("⏳ Сессия поиска устарела, введи .gdz заново.", show_alert=True)
+            return
+
+        if callback.from_user.id != sess["owner_id"]:
+            await callback.answer("Эти кнопки для владельца чата!", show_alert=True)
+            return
+
+        mark_bot_touched(callback.message.business_connection_id, callback.message.message_id)
+
+        if action == "x":
+            gdz_sessions.pop(sess_id, None)
+            try:
+                await callback.message.delete()
+            except Exception:
+                await callback.message.edit_text("❌ Поиск ГДЗ закрыт.")
+            await callback.answer()
+            return
+
+        if action == "p" and len(parts) >= 4:
+            sess["part"] = parts[3]
+            kb = _build_gdz_picker_keyboard(sess_id, part=sess["part"], year=sess["year"], books=sess["books"])
+            await callback.message.edit_reply_markup(reply_markup=kb)
+            await callback.answer(f"Выбрана часть {sess['part']}")
+            return
+
+        if action == "y" and len(parts) >= 4:
+            sess["year"] = parts[3]
+            kb = _build_gdz_picker_keyboard(sess_id, part=sess["part"], year=sess["year"], books=sess["books"])
+            await callback.message.edit_reply_markup(reply_markup=kb)
+            await callback.answer(f"Выбран год {sess['year']}")
+            return
+
+        selected_book = None
+        if action == "b" and len(parts) >= 4 and parts[3].isdigit():
+            idx = int(parts[3])
+            if 0 <= idx < len(sess["books"]):
+                selected_book = sess["books"][idx]
+
+        if action in ("b", "go"):
+            subj = sess["subject"]
+            grade = sess["grade"]
+            task_num = sess["task_num"]
+            part = sess["part"]
+            year = sess["year"]
+            book_label = selected_book["label"] if selected_book else f"ч.{part}, {year}"
+
+            await callback.answer("🔍 Ищу решение...")
+            await callback.message.edit_text(
+                f"📚 <i>Ищу решение: {escape_html(subj)}, {escape_html(grade)} класс, №{escape_html(task_num)} ({escape_html(book_label)})...</i>",
+                parse_mode="HTML"
+            )
+
+            solution = await fetch_gdz_solution(
+                subj,
+                grade,
+                task_num,
+                part=part,
+                year=year,
+                book_url=selected_book["url"] if selected_book else None,
+                books_pool=sess["books"],
+            )
+            kb_retry = _build_gdz_picker_keyboard(sess_id, part=part, year=year, books=sess["books"])
+            if not solution:
+                await callback.message.edit_text(
+                    f"❌ По параметрам <b>{escape_html(book_label)}</b> номер <b>№{escape_html(task_num)}</b> не найден.\n"
+                    f"Попробуй выбрать другую часть, год или автора:",
+                    reply_markup=kb_retry,
+                    parse_mode="HTML"
+                )
+                return
+
+            ans_text = (solution.get("text") or "").strip()
+            ans_imgs = solution.get("images") or []
+            src_url = (solution.get("source_url") or "").strip()
+            src_line = f"\n🔗 <i>Источник: {escape_html(src_url)}</i>" if src_url else ""
+            header = (
+                f"📚 <b>ГДЗ — {escape_html(subj.capitalize())}, {escape_html(grade)} класс, "
+                f"№{escape_html(task_num)} ({escape_html(book_label)})</b>{src_line}"
+            )
+
+            sent_any_photo = False
+            for img_url in ans_imgs:
+                try:
+                    ph_msg = await callback.message.answer_photo(img_url)
+                    mark_bot_touched(ph_msg.business_connection_id, ph_msg.message_id)
+                    sent_any_photo = True
+                except Exception as e:
+                    logging.warning(f"Не удалось отправить фото ГДЗ ({img_url}): {e}")
+
+            if sent_any_photo and not ans_text:
+                await callback.message.edit_text(
+                    f"{header}\n🖼 <i>Ответ отправлен картинкой выше.</i>",
+                    reply_markup=kb_retry,
+                    parse_mode="HTML"
+                )
+            elif ans_text:
+                await callback.message.edit_text(
+                    f"{header}\n\n{escape_html(ans_text)}",
+                    reply_markup=kb_retry,
+                    parse_mode="HTML"
+                )
+            elif sent_any_photo:
+                await callback.message.edit_text(
+                    f"{header}\n🖼 <i>Решение прикреплено выше.</i>",
+                    reply_markup=kb_retry,
+                    parse_mode="HTML"
+                )
+            else:
+                await callback.message.edit_text(
+                    "❌ Решение пустое. Выбери другой учебник или часть:",
+                    reply_markup=kb_retry,
+                    parse_mode="HTML"
+                )
+    except Exception as e:
+        logging.error(f"Ошибка в callback ГДЗ: {e}")
+        await callback.answer("⚠️ Ошибка при поиске ГДЗ", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("calc_"))
