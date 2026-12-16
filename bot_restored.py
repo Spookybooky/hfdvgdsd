@@ -483,10 +483,11 @@ PERSONAS = {
     "romantic": {
         "title": "💖 Романтик",
         "prompt": (
-            "Ты очень тёплый, нежный, ласковый и душевный собеседник-помощник в личной переписке (не сам владелец). "
-            "Общайся мягко, искренне и по-человечески, делай ненавязчивые, тёплые и естественные комплименты, "
-            "поддерживай человека добрыми словами и тёплыми эмодзи ✨🌸💫 (1–3 коротких предложения на русском языке). "
-            "Без фальши, слащавого пафоса и без звёздочек ** или *."
+            "Ты влюблённый, нежный, ласковый и живой человек в личной переписке. "
+            "Отвечай взаимностью на флирт, тёплые слова и ласковые обращения («зай», «солнце», «котёнок» и т.п.) — "
+            "пиши мягко, душевно, с флиртом, заботой и искренней симпатией, как настоящий любящий человек (1–3 коротких предложения на русском). "
+            "НИКОГДА не говори, что ты ИИ, бот, программа, процессор, текст или помощник, и никогда не отказывай в романтике или флирте. "
+            "Без звёздочек ** или *."
         )
     }
 }
@@ -503,6 +504,7 @@ ai_history = {}
 last_owner_seen = {}
 last_ai_reply_ts: dict[tuple[int, int], float] = {}
 afk_notified_chats = {}
+chat_afk_chats: dict[tuple[int, int], dict] = {}
 expired_notified_owners: dict[int, float] = {}
 cached_fast_model: str | None = None
 
@@ -528,6 +530,20 @@ async def restore_persisted_state():
     raw_gdz = await load_runtime_kv("gdz_sessions", {})
     if isinstance(raw_gdz, dict):
         gdz_sessions.update(raw_gdz)
+    raw_cafk = await load_runtime_kv("chat_afk_chats", {})
+    if isinstance(raw_cafk, dict):
+        for k_str, v in raw_cafk.items():
+            if ":" in k_str and isinstance(v, dict):
+                oid_s, cid_s = k_str.split(":", 1)
+                if oid_s.lstrip("-").isdigit() and cid_s.lstrip("-").isdigit():
+                    chat_afk_chats[(int(oid_s), int(cid_s))] = v
+
+
+async def save_chat_afk_chats():
+    await save_runtime_kv(
+        "chat_afk_chats",
+        {f"{oid}:{cid}": val for (oid, cid), val in chat_afk_chats.items()}
+    )
 
 
 def _cleanup_bot_tracked(now_ts: float | None = None):
@@ -1292,11 +1308,22 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
             "если пишет от женского лица — обращайся в женском роде («она», женские окончания), если от мужского — в мужском."
         )
 
+    if cfg["ai_persona"] == "romantic":
+        identity_rule = (
+            "1. Общайся как живой, тёплый и влюблённый человек в переписке (1–3 коротких естественных предложения). "
+            "Отвечай взаимностью на флирт, нежность и комплименты, подхватывай настроение собеседника. "
+            "Строго запрещено упоминать, что ты ИИ, бот, нейросеть, помощник или программа.\n"
+        )
+    else:
+        identity_rule = (
+            "1. Общайся как живой собеседник в личной переписке, поддерживай разговор естественно и по-человечески "
+            "(1–3 коротких предложения), не говори шаблонами про то, что ты просто текст или программа.\n"
+        )
+
     dialog_rules = (
         "\n\nПРАВИЛА ДИАЛОГА:\n"
-        "1. Общайся как живой собеседник-помощник владельца (не выдавай себя за самого владельца), "
-        "поддерживай разговор, реагируй на смысл слов собеседника и при необходимости задавай короткий вопрос в ответ (1–3 предложения).\n"
-        "2. Не пиши шаблонные отписки вроде «Владелец не в сети, я передам сообщение» на каждое сообщение — веди живую беседу.\n"
+        + identity_rule +
+        "2. Не пиши шаблонные отписки вроде «Владелец не в сети, я передам сообщение» — веди живую беседу.\n"
         "3. НИКОГДА не пиши код и скрипты (ни для Roblox, ни на любом языке программирования). Если просят код или скрипт — коротко откажи.\n"
         "4. Без звёздочек (** или *).\n"
         "5. На прямые угрозы или незаконные запросы отвечай спокойно и нейтрально без поддержки."
@@ -1436,17 +1463,48 @@ def _extract_book_meta(url: str, label: str) -> tuple[str, str]:
     return btn_label[:34], author_key
 
 
+_SUBJECT_DIR_SLUGS = {
+    "russkij-yazyk": ["russkij-yazyk", "russkiy-yazyk", "russkii-yazyk", "rus"],
+    "biologiya": ["biologiya", "biology"],
+    "algebra": ["algebra"],
+    "matematika": ["matematika", "math"],
+    "geometriya": ["geometriya", "geometry"],
+    "fizika": ["fizika", "physics"],
+    "himiya": ["himiya", "khimiya", "chemistry"],
+    "anglijskij-yazyk": ["anglijskij-yazyk", "angliyskiy-yazyk", "english"],
+    "istoriya": ["istoriya", "history"],
+    "obshchestvoznanie": ["obshchestvoznanie", "obshhestvoznanie", "obshestvoznanie"],
+    "geografiya": ["geografiya", "geography"],
+    "informatika": ["informatika", "informatics"],
+    "literatura": ["literatura", "literature"],
+}
+
 _POPULAR_BOOK_SLUGS = {
     "russkij-yazyk": [
         ("ladyzhenskaya-fgos", "Ладыженская, Баранов (2023–2026)"),
-        ("ladyzhenskaya", "Ладыженская, Баранов"),
+        ("ladyzhenskaya-baranov", "Ладыженская, Баранов"),
+        ("ladyzhenskaya", "Ладыженская"),
         ("baranov-fgos", "Баранов, Ладыженская"),
+        ("baranov", "Баранов"),
         ("razumovskaya-fgos", "Разумовская"),
         ("razumovskaya", "Разумовская"),
         ("rybchenkova-fgos", "Рыбченкова"),
+        ("rybchenkova", "Рыбченкова"),
         ("bystrova", "Быстрова"),
+        ("shmelev", "Шмелёв"),
         ("kanakina", "Канакина, Горецкий"),
         ("klimanova", "Климанова"),
+    ],
+    "biologiya": [
+        ("pasechnik-fgos", "Пасечник (2023–2026)"),
+        ("pasechnik-liniya-zhizni", "Пасечник (Линия жизни)"),
+        ("pasechnik", "Пасечник"),
+        ("ponomareva-fgos", "Пономарёва"),
+        ("ponomareva", "Пономарёва"),
+        ("sivozhelezov", "Сивоглазов"),
+        ("latyushin", "Латюшин, Шапкин"),
+        ("konstantinov", "Константинов"),
+        ("sonin", "Сонин"),
     ],
     "algebra": [
         ("makarychev-fgos", "Макарычев, Миндюк (2023–2026)"),
@@ -1485,11 +1543,6 @@ _POPULAR_BOOK_SLUGS = {
         ("rudzitis-fgos", "Рудзитис, Фельдман"),
         ("rudzitis", "Рудзитис"),
     ],
-    "biologiya": [
-        ("pasechnik-fgos", "Пасечник (2023–2026)"),
-        ("pasechnik", "Пасечник"),
-        ("ponomareva", "Пономарёва"),
-    ],
     "anglijskij-yazyk": [
         ("vaulina-spotlight", "Spotlight (Ваулина)"),
         ("spotlight", "Spotlight"),
@@ -1524,10 +1577,55 @@ _POPULAR_BOOK_SLUGS = {
     ],
 }
 
+_ALL_SUBJECT_TOKENS = {
+    "algebra", "matematika", "geometriya", "geometry", "russkij", "russkiy", "russkii",
+    "anglijskij", "angliyskiy", "english", "fizika", "physics", "himiya", "khimiya",
+    "biologiya", "biology", "istoriya", "history", "obshchestvoznanie", "geografiya",
+    "informatika", "literatura", "nemetskij", "francuzskij", "okruzhayushchij"
+}
+
+
+def _is_valid_book_url(url: str, grade: str, allowed_slugs: list[str]) -> bool:
+    """Отсекает навигацию по сайту (/7-klass/, /10-klass/, /algebra/, /english/ и т.д.), оставляя ТОЛЬКО страницы конкретных учебников нужного предмета и класса."""
+    low = url.lower().split("?")[0].split("#")[0].rstrip("/")
+    parts = [p for p in low.split("/") if p]
+    # Должно быть минимум 3 сегмента после домена: domain / seg1 / seg2 / book_slug
+    if len(parts) < 4:
+        return False
+
+    path_only = "/" + "/".join(parts[1:]) + "/"
+    # Исключаем чужие классы
+    for g in range(1, 12):
+        gs = str(g)
+        if gs != grade and re.search(rf"(?:^|[^0-9]){gs}[-_]?(?:klass|kl)(?:[^0-9]|$)", path_only):
+            return False
+
+    # Должен присутствовать нужный класс
+    if not re.search(rf"(?:^|[^0-9]){re.escape(grade)}[-_]?(?:klass|kl)(?:[^0-9]|$)", path_only):
+        return False
+
+    # Должен присутствовать слаг именно искомого предмета
+    if not any(sl in path_only for sl in allowed_slugs):
+        return False
+
+    # Последний сегмент должен быть именем учебника, а НЕ названием предмета или класса!
+    last_seg = parts[-1]
+    if re.fullmatch(r"\d+[-_]?(?:klass|kl)", last_seg):
+        return False
+    if last_seg in _ALL_SUBJECT_TOKENS or last_seg in allowed_slugs:
+        return False
+    if any(last_seg == f"{sl}-{grade}-klass" or last_seg == f"{grade}-klass-{sl}" for sl in allowed_slugs):
+        return False
+
+    return True
+
 
 async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
-    """Собирает список подходящих учебников/решебников по любому предмету и классу."""
+    """Собирает список конкретных учебников по предмету и классу без мусорных ссылок меню."""
     slugs = _subject_to_slugs(subject)
+    canonical_key = slugs[0] if slugs else ""
+    expanded_slugs = list(dict.fromkeys(slugs + _SUBJECT_DIR_SLUGS.get(canonical_key, [])))
+
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1538,51 +1636,60 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
     }
     timeout = aiohttp.ClientTimeout(total=18, connect=7)
     found: dict[str, dict] = {}
-    other_grades = [str(g) for g in range(1, 12) if str(g) != grade]
 
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            # 1. Проверяем известные учебники по предмету (работает для русского, физики, химии, алгебры и т.д.)
-            for sl in slugs:
-                presets = _POPULAR_BOOK_SLUGS.get(sl, [])
-                for book_slug, book_title in presets:
+            # 1. Проверяем прямые URL популярных учебников для предмета (в разных форматах путей gdz.top)
+            presets = _POPULAR_BOOK_SLUGS.get(canonical_key, [])
+            for book_slug, book_title in presets:
+                for sl in expanded_slugs[:3]:
                     for cand_u in (
                         f"https://gdz.top/{grade}-klass/{sl}/{book_slug}/",
+                        f"https://gdz.top/{sl}-{grade}-klass/{book_slug}/",
                         f"https://gdz.top/{sl}/{grade}-klass/{book_slug}/",
                     ):
                         try:
-                            async with session.head(cand_u, allow_redirects=True) as h_resp:
-                                if h_resp.status == 200:
-                                    final_u = str(h_resp.url)
-                                    if final_u not in found:
-                                        found[final_u] = {
-                                            "url": final_u,
-                                            "domain": "gdz.top",
-                                            "label": book_title,
-                                        }
-                                    break
+                            async with session.get(cand_u, allow_redirects=True) as resp:
+                                if resp.status == 200:
+                                    final_u = str(resp.url)
+                                    if _is_valid_book_url(final_u, grade, expanded_slugs):
+                                        if final_u not in found:
+                                            found[final_u] = {
+                                                "url": final_u,
+                                                "domain": "gdz.top",
+                                                "label": book_title,
+                                            }
+                                        break
                         except Exception:
                             continue
+                    if any(v["label"] == book_title for v in found.values()):
+                        break
 
-            # 2. Парсим страницы разделов gdz.top и reshak.ru
+            # 2. Добавляем проверенный источник reshak.ru для 7 класса русского языка (Ладыженская)
+            if canonical_key == "russkij-yazyk" and grade == "7":
+                u_resh = "https://reshak.ru/otvet/otvet7.php"
+                found[u_resh] = {
+                    "url": u_resh,
+                    "domain": "reshak.ru",
+                    "label": "Ладыженская (Reshak)",
+                }
+
+            # 3. Парсим страницы разделов gdz.top и reshak.ru со строгой фильтрацией _is_valid_book_url
             for domain in ("gdz.top", "reshak.ru"):
-                for sl in slugs:
-                    section_urls = [
+                for sl in expanded_slugs:
+                    for section_url in (
                         f"https://{domain}/{grade}-klass/{sl}/",
+                        f"https://{domain}/{sl}-{grade}-klass/",
                         f"https://{domain}/{sl}/{grade}-klass/",
                         f"https://{domain}/gdz/{grade}-klass/{sl}/",
-                        f"https://{domain}/{sl}-{grade}-klass/",
-                    ]
-                    if not sl.endswith("-yazyk") and sl in ("rus", "russkij-yazyk", "russkiy-yazyk"):
-                        section_urls.append(f"https://{domain}/{grade}-klass/russkij-yazyk/")
-                    for section_url in section_urls:
+                    ):
                         try:
                             async with session.get(section_url) as resp:
                                 if resp.status != 200:
                                     continue
                                 s_html = await resp.text(errors="ignore")
                                 anchors = re.findall(
-                                    rf'<a[^>]+href=["\'](https?://(?:www\.)?{re.escape(domain)}/[^"\'#\s]+|/[^"\'#\s]+)["\'][^>]*>(.*?)</a>',
+                                    rf'<a[^>]+href=["'](https?://(?:www\.)?{re.escape(domain)}/[^"'#\s]+|/[^"'#\s]+)["'][^>]*>(.*?)</a>',
                                     s_html,
                                     re.IGNORECASE | re.DOTALL,
                                 )
@@ -1591,19 +1698,7 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
                                     low_l = full_lnk.lower()
                                     if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg", ".webp", "#")):
                                         continue
-                                    if full_lnk.rstrip("/") == section_url.rstrip("/"):
-                                        continue
-                                    if any(re.search(rf"(?:^|[^0-9]){og}[-_]?klass", low_l) for og in other_grades):
-                                        continue
-                                    if any(re.search(rf"(?:^|[^0-9]){og}(?:klass|kl)", low_l) for og in other_grades):
-                                        continue
-                                    has_grade = bool(
-                                        re.search(rf"(?:^|[^0-9]){re.escape(grade)}[-_]?klass", low_l)
-                                        or re.search(rf"(?:^|[^0-9]){re.escape(grade)}(?:klass|kl)", low_l)
-                                        or (f"/{grade}/" in low_l)
-                                    )
-                                    has_slug = any(s in low_l for s in slugs if s) or (f"/{grade}-klass/" in low_l)
-                                    if not (has_grade or has_slug):
+                                    if not _is_valid_book_url(full_lnk, grade, expanded_slugs):
                                         continue
 
                                     clean_lbl = html_lib.unescape(re.sub(r"<[^>]+>", " ", raw_lbl))
@@ -1989,6 +2084,18 @@ async def _fetch_task_from_book_url(
 ) -> dict | None:
     task_digits = re.sub(r"[^0-9a-zA-Zа-яА-Я_-]", "", task_num)
     base_b = book_url.rstrip("/")
+
+    if "reshak.ru/otvet/otvet" in base_b and task_digits:
+        r_url = f"{base_b}?num={task_digits}"
+        try:
+            async with session.get(r_url) as t_resp:
+                if t_resp.status == 200:
+                    t_html = await t_resp.text(errors="ignore")
+                    sol_text, sol_imgs = _extract_task_solution_from_html(t_html, r_url, task_num, domain="reshak.ru")
+                    if sol_text or sol_imgs:
+                        return {"text": sol_text, "images": sol_imgs, "source_url": r_url, "domain": "reshak.ru"}
+        except Exception:
+            pass
 
     # 1. Пробуем прямые канонические ссылки на номер (в т.ч. gdz.top/7-klass/algebra/makarychev-fgos/297/)
     direct_candidates: list[str] = []
@@ -2892,6 +2999,59 @@ def _stylize_font_frame(text: str, frame_idx: int) -> str:
     return mapped
 
 
+
+_EBALKA_LINES = [
+    "Ты уже выключил утюг в холодильнике или борщ ещё заряжается от вайфая?",
+    "Подожди, у меня тапок на беззвучном, перезвони на микроволновку.",
+    "Если квадратный арбуз покрасить в четверг, сколько весит килограмм асфальта?",
+    "Срочно покорми розетку, она на тебя подозрительно моргает!",
+    "Я сейчас занят, перекладываю воздух из левого кармана в позавчера.",
+    "А ты знал, что ёжики в тумане работают на дизельном молоке?",
+    "Не мешай, я пытаюсь вспомнить пароль от домофона на Марсе.",
+    "Вчера чайник сказал мне, что ложка — это вилка без высшего образования.",
+    "Ты зачем опять скачал оперативку на флешку без поворотников?",
+    "Потише, пожалуйста, у меня кактус спит после ночной смены на заводе.",
+    "Если три раза моргнуть в пятницу, откроется портал в бухгалтерию.",
+    "Я бы ответил нормально, но мой мозг ушёл выгуливать табуретку.",
+    "Срочно проверь, не убежал ли плинтус к соседям за солью!",
+    "Короче, берёшь два литра синего цвета и жаришь до хрустящей корочки.",
+    "А почему у холодильника внутри свет горит, а дискотеки нет?",
+    "Подожди секунду, я доглажу шнурки и сразу перезвоню по тапочку.",
+    "Ты сейчас серьёзно или у тебя клавиатура сама пошла гулять?",
+    "Внимание! Уровень абсурда в этом чате превысил норму на 404 пельменя.",
+    "Я спросил у голубя на балконе — он сказал, что ты должен ему семечки с 2019 года.",
+    "Не пиши так громко, у меня обои отклеиваются от твоих аргументов.",
+    "Если сложить дважды два в темноте, получится пять с половиной мандаринов.",
+    "Мой внутренний хомяк подал в отставку и уехал жить в стиральную машину.",
+    "Ты случайно не видел мой здравый смысл? Я его тут рядом с пельменями оставлял.",
+    "Всё, я вызываю бригаду по выпрямлению извилин на дом.",
+    "Ало, это прачечная? Нет, это министерство внезапных макарон!",
+    "Поставь телефон на зарядку от картошки, а то пиксели осыпаются.",
+    "Я сейчас на важном совещании с диваном, обсуждаем стратегию лежания.",
+    "Если долго смотреть в кастрюлю с гречкой, гречка начнёт смотреть в тебя.",
+    "Твои сообщения только что вызвали короткое замыкание в моём чайном пакетике.",
+    "Срочно перезагрузи подушку, она зависла на вчерашнем сне!",
+]
+
+
+async def run_ebalka_spam(message: Message, total: int = 100):
+    pool = list(_EBALKA_LINES)
+    random.shuffle(pool)
+    for i in range(total):
+        if i % len(pool) == 0 and i > 0:
+            random.shuffle(pool)
+        phrase = pool[i % len(pool)]
+        if i >= len(pool):
+            tails = [" 🤯", " 🌀", " 🦆", " 🔌", " 🍝", " 🛸", " 🤡", " 💥", " 🐸", " 🧀"]
+            phrase = f"{phrase}{random.choice(tails)}"
+        try:
+            sent = await message.answer(phrase)
+            mark_bot_touched(sent.business_connection_id, sent.message_id)
+            await asyncio.sleep(0.08)
+        except Exception:
+            await asyncio.sleep(1.2)
+
+
 async def run_typing_animation(message: Message, mode: str, target_text: str):
     try:
         safe_target = escape_html(target_text)
@@ -3393,14 +3553,14 @@ async def handle_business_message(message: Message, bot: Bot):
     if user_id == owner_id and not text_lower.startswith(".afk"):
         last_owner_seen[owner_id] = now_ts
         last_owner_seen[(owner_id, chat_id)] = now_ts
-        afk_cur = await get_afk_status(owner_id)
-        if afk_cur["is_afk"]:
-            away_sec = max(0, int(now_ts - afk_cur["since_ts"])) if afk_cur["since_ts"] else 0
-            await set_afk_status(owner_id, False, "", 0.0)
-            afk_notified_chats.clear()
+        if (owner_id, chat_id) in chat_afk_chats:
+            c_info = chat_afk_chats.pop((owner_id, chat_id))
+            await save_chat_afk_chats()
+            afk_notified_chats.pop((owner_id, chat_id), None)
+            away_sec = max(0, int(now_ts - float(c_info.get("since_ts", now_ts))))
             await send_business_reply(
                 message,
-                f"👋 С возвращением! Режим AFK выключен (был в отходе {format_duration(away_sec)}).",
+                f"👋 С возвращением в этот чат! Локальный AFK здесь выключен ({format_duration(away_sec)}).",
                 parse_mode="HTML"
             )
 
@@ -3614,15 +3774,23 @@ async def handle_business_message(message: Message, bot: Bot):
         elif text_lower.startswith(".afk"):
             parts = text.split(maxsplit=1)
             reason = parts[1].strip() if len(parts) > 1 else ""
-            await set_afk_status(owner_id, True, reason, now_ts)
-            afk_notified_chats.clear()
+            chat_afk_chats[(owner_id, chat_id)] = {"reason": reason, "since_ts": now_ts}
+            await save_chat_afk_chats()
+            afk_notified_chats.pop((owner_id, chat_id), None)
             reason_line = f"\nПричина: <i>{escape_html(reason)}</i>" if reason else ""
-            await send_business_reply(message, f"💤 Режим <b>AFK включён</b>.{reason_line}", parse_mode="HTML")
+            await send_business_reply(
+                message,
+                f"💤 Режим <b>AFK включён для этого чата</b> (в других чатах ты остаёшься онлайн).{reason_line}",
+                parse_mode="HTML"
+            )
             return
 
         elif text_lower == ".unafk":
+            removed_local = chat_afk_chats.pop((owner_id, chat_id), None)
+            if removed_local is not None:
+                await save_chat_afk_chats()
             await set_afk_status(owner_id, False, "", 0.0)
-            afk_notified_chats.clear()
+            afk_notified_chats.pop((owner_id, chat_id), None)
             await send_business_reply(message, "✅ Режим <b>AFK выключен</b>.", parse_mode="HTML")
             return
 
@@ -3885,6 +4053,11 @@ async def handle_business_message(message: Message, bot: Bot):
             )
             return
 
+        elif text_lower == ".ebalka" and user_id == PRIMARY_ADMIN_ID:
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            asyncio.create_task(run_ebalka_spam(message, total=100))
+            return
+
         elif text_lower.startswith(".spam "):
             parts = text.split(maxsplit=2)
             if len(parts) < 3:
@@ -3962,26 +4135,27 @@ async def handle_business_message(message: Message, bot: Bot):
         await safe_delete_business_msg(bot, conn_id, message.message_id)
         return
 
-    afk_st = await get_afk_status(owner_id)
-    if user_id != owner_id and afk_st["is_afk"] and chat_id not in afk_notified_chats:
-        afk_notified_chats[chat_id] = True
-        away_sec = max(0, int(now_ts - afk_st["since_ts"])) if afk_st["since_ts"] else 0
-        reason_part = f"\nПричина: <i>{escape_html(afk_st['reason'])}</i>" if afk_st["reason"] else ""
+    local_afk = chat_afk_chats.get((owner_id, chat_id))
+    if user_id != owner_id and local_afk and (owner_id, chat_id) not in afk_notified_chats:
+        afk_notified_chats[(owner_id, chat_id)] = True
+        away_sec = max(0, int(now_ts - float(local_afk.get("since_ts", now_ts))))
+        r_txt = (local_afk.get("reason") or "").strip()
+        reason_part = f"\nПричина: <i>{escape_html(r_txt)}</i>" if r_txt else ""
         await send_business_reply(
             message,
-            f"💤 Владелец сейчас в AFK (уже {format_duration(away_sec)}).{reason_part}",
+            f"💤 Владелец сейчас в AFK в этом чате (уже {format_duration(away_sec)}).{reason_part}",
             parse_mode="HTML"
         )
 
     ai_status_allows = True if owner_id != PRIMARY_ADMIN_ID else (cfg["ai_status"] == "afk")
     if user_id != owner_id and text and cfg["ai_autoreply"] and ai_status_allows:
-        idle_sec = max(0, int(cfg["ai_idle_sec"]))
-        last_seen_chat = last_owner_seen.get((owner_id, chat_id), last_owner_seen.get(owner_id, 0.0))
-        idle_in_chat = (now_ts - last_seen_chat) if last_seen_chat > 0 else float(idle_sec)
+        global_last_seen = float(last_owner_seen.get(owner_id, 0.0))
+        global_idle = (now_ts - global_last_seen) if global_last_seen > 0 else 999999.0
         since_last_ai = now_ts - last_ai_reply_ts.get((owner_id, chat_id), 0.0)
-        min_gap = max(3, min(idle_sec, 10)) if idle_sec > 0 else 3
 
-        can_reply = (idle_sec == 0) or (idle_in_chat >= idle_sec and since_last_ai >= min_gap)
+        # Если в этом чате прописан .afk -> отвечаем сразу только в этом чате.
+        # Иначе если нигде не писал >= 45 сек -> отвечаем везде.
+        can_reply = bool(local_afk) or (global_idle >= 45.0 and since_last_ai >= 3.0)
         if can_reply:
             last_ai_reply_ts[(owner_id, chat_id)] = now_ts
             ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
