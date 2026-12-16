@@ -1548,8 +1548,10 @@ def _subject_to_slugs(subject: str) -> list[str]:
 
 
 def _clean_latex_and_junk(text: str) -> str:
-    # Нормализуем пробелы и типографские символы, сохраняя LaTeX-формулы ($...$, $$...$$, \frac, \sqrt, степени)
+    # Убираем только явный мусор разметки/сайта, но сохраняем математику и формулы
     text = text.replace("\u00a0", " ")
+    text = re.sub(r"\s*\{\\cdot\}\s*", " · ", text)
+    text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
     text = re.sub(r"[ \t]+", " ", text)
     return text.strip()
 
@@ -1661,6 +1663,7 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
     )
     extracted_lines: list[str] = []
     seen_lines: set[str] = set()
+    seen_norm: list[str] = []
     for blk in text_blocks:
         link_cnt = len(re.findall(r"<a\b", blk, re.IGNORECASE))
         plain = re.sub(r"<[^>]+>", " ", blk)
@@ -1675,11 +1678,16 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
             continue
         if any(jp in low_p for jp in junk_phrases):
             continue
-        if low_p.count("{") + low_p.count("}") + low_p.count(";") >= 3:
+        if low_p.count("{") + low_p.count("}") + low_p.count(";") >= 4:
             continue
-        if any(plain in ex or ex in plain for ex in seen_lines):
+
+        # Нормализованная строка для отсеивания дублей/пересказов одного и того же абзаца
+        norm = re.sub(r"[^a-zа-яё0-9]+", "", low_p)
+        if not norm:
             continue
-        seen_lines.add(plain)
+        if any(norm in prev or prev in norm for prev in seen_norm):
+            continue
+        seen_norm.append(norm)
         extracted_lines.append(plain)
 
     solution_text = "\n".join(extracted_lines).strip()
