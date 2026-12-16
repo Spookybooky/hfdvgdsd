@@ -1423,7 +1423,7 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
 def _build_gdz_picker_keyboard(
     sess_id: str,
     part: str = "1",
-    year: str = "2024",
+    year: str = "2023-2026",
     books: list[dict] | None = None,
 ) -> InlineKeyboardMarkup:
     books = books or []
@@ -1436,13 +1436,16 @@ def _build_gdz_picker_keyboard(
         InlineKeyboardButton(text=p2_txt, callback_data=f"gdz_p_{sess_id}_2"),
     ])
 
-    years = ["2023", "2024", "2025", "2026"]
+    year_ranges = [
+        ("2019-2022", "2019–2022"),
+        ("2023-2026", "2023–2026"),
+    ]
     rows.append([
         InlineKeyboardButton(
-            text=(f"✅ {y}" if year == y else y),
-            callback_data=f"gdz_y_{sess_id}_{y}"
+            text=(f"✅ {disp}" if year == code else disp),
+            callback_data=f"gdz_y_{sess_id}_{code}"
         )
-        for y in years
+        for code, disp in year_ranges
     ])
 
     for i in range(0, len(books), 2):
@@ -1610,6 +1613,21 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
     scored_imgs.sort(key=lambda x: x[0], reverse=True)
     images = [u for _, u in scored_imgs[:3]]
 
+    # Удаляем служебные блоки с карточкой учебника, меню ГДЗ и дублирующими блоками
+    scope_html = re.sub(
+        r'<(?:div|section|ul|dl)[^>]*(?:class|id)=["\'][^"\']*(?:book-info|book-meta|isbn|switcher|tabs|popular|other|menu|nav|header|footer|sidebar|related)[^"\']*["\'][^>]*>.*?</(?:div|section|ul|dl)>',
+        " ",
+        scope_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    junk_prefixes = (
+        "номер ", "тип:", "год издания:", "уровень обучения:", "цвет обложки:",
+        "isbn:", "допущено министерством", "популярные гдз", "учебник", "рабочая тетрадь",
+        "контрольные задания", "тренировочные упражнения", "грамматический тренажёр",
+        "сборник грамматических", "глава ", "параграф ", "вернуться к содержанию",
+        "условие.", "скриншот условия", "скриншот решения",
+    )
     junk_phrases = (
         "готовые домашние задания", "gdz.top", "выберите номер", "поделиться",
         "навигация по записям", "оставить комментарий", "вопрос — ответ",
@@ -1623,6 +1641,10 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         "для выполнения действия войдите на сайт", "премиум подписка в подарок",
         "получить подписку", "войдите удобным способом", "ваши данные в безопасности",
         "window.yacontextcb", "vk.widgets.comments", "function()", "settimeout(", "setinterval(",
+        "теперь определим, является ли эта зависимость прямой пропорциональностью",
+        "это и есть искомая формула, которая выражает зависимость",
+        "наша формула", "в ней:", "s выступает в роли", "t выступает в роли",
+        "для решения задачи воспользуемся основной формулой",
     )
 
     text_blocks = re.findall(
@@ -1636,22 +1658,26 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         link_cnt = len(re.findall(r"<a\b", blk, re.IGNORECASE))
         plain = re.sub(r"<[^>]+>", " ", blk)
         plain = html_lib.unescape(re.sub(r"\s+", " ", plain)).strip()
-        if len(plain) < 3 or len(plain) > 1500:
+        if len(plain) < 3 or len(plain) > 1200:
             continue
-        if link_cnt >= 4 and len(plain) < 250:
+        if link_cnt >= 3 and len(plain) < 250:
             continue
         low_p = plain.lower()
+        if any(low_p.startswith(jp) for jp in junk_prefixes):
+            continue
         if any(jp in low_p for jp in junk_phrases):
             continue
         if low_p.count("{") + low_p.count("}") + low_p.count(";") >= 3:
             continue
-        if plain not in seen_lines:
-            seen_lines.add(plain)
-            extracted_lines.append(plain)
+        # Отсекаем строки, являющиеся склейкой или подстрокой уже добавленных строк
+        if any(plain in ex or ex in plain for ex in seen_lines):
+            continue
+        seen_lines.add(plain)
+        extracted_lines.append(plain)
 
     solution_text = "\n".join(extracted_lines).strip()
-    if len(solution_text) > 2500:
-        solution_text = solution_text[:2500].rsplit("\n", 1)[0].strip()
+    if len(solution_text) > 1800:
+        solution_text = solution_text[:1800].rsplit("\n", 1)[0].strip()
 
     return solution_text, images
 
@@ -3137,14 +3163,14 @@ async def handle_business_message(message: Message, bot: Bot):
                 "grade": grade,
                 "task_num": task_num,
                 "part": "1",
-                "year": "2024",
+                "year": "2023-2026",
                 "books": books,
             }
             if len(gdz_sessions) > 100:
                 oldest_key = next(iter(gdz_sessions))
                 gdz_sessions.pop(oldest_key, None)
 
-            kb = _build_gdz_picker_keyboard(sess_id, part="1", year="2024", books=books)
+            kb = _build_gdz_picker_keyboard(sess_id, part="1", year="2023-2026", books=books)
             hint_books = (
                 f"Найдено учебников: <b>{len(books)}</b>. Нажми на нужного автора или выбери часть и год:"
                 if books else "Выбери часть учебника, год и нажми «Найти»:"
