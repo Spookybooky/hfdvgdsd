@@ -1317,10 +1317,10 @@ def _subject_to_slugs(subject: str) -> list[str]:
     return [slug] if slug else []
 
 
-def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str) -> tuple[str, list[str]]:
+def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, domain: str = "gdz.top") -> tuple[str, list[str]]:
     # Вырезаем скрипты, стили, шапки, футеры, сайдбары и рекламные виджеты
-    cleaned_html = re.sub(r"<script[^>]*>.*?</script>", " ", t_html, flags=re.IGNORECASE | re.DOTALL)
-    cleaned_html = re.sub(r"<style[^>]*>.*?</style>", " ", cleaned_html, flags=re.IGNORECASE | re.DOTALL)
+    cleaned_html = re.sub(r"<script\b[^>]*>.*?</script>", " ", t_html, flags=re.IGNORECASE | re.DOTALL)
+    cleaned_html = re.sub(r"<style\b[^>]*>.*?</style>", " ", cleaned_html, flags=re.IGNORECASE | re.DOTALL)
     cleaned_html = re.sub(
         r"<(?:aside|header|footer|nav)[^>]*>.*?</(?:aside|header|footer|nav)>",
         " ",
@@ -1328,28 +1328,27 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str) 
         flags=re.IGNORECASE | re.DOTALL,
     )
     cleaned_html = re.sub(
-        r'<div[^>]*class=["\'][^"\']*(?:sidebar|related|popular|other-books|books-list|comments|breadcrumb|nav-links|pagination|ya-adv|yandex|reklama|banner|modal|popup|login|auth|promo|gift)[^"\']*["\'][^>]*>.*?</div>',
+        r'<div[^>]*class=["\'][^"\']*(?:sidebar|related|popular|other-books|books-list|comments|breadcrumb|nav-links|pagination|ya-adv|yandex|reklama|banner|modal|popup|login|auth|promo|gift|ads|ad-block)[^"\']*["\'][^>]*>.*?</div>',
         " ",
         cleaned_html,
         flags=re.IGNORECASE | re.DOTALL,
     )
 
     main_match = re.search(
-        r'<(?:article|div|main)[^>]*(?:class|id)=["\'][^"\']*(?:entry-content|post-content|task-content|solution-content|gdz-content|content-area|single-content|article-body)[^"\']*["\'][^>]*>(.*?)</(?:article|div|main)>',
+        r'<(?:article|div|main)[^>]*(?:class|id)=["\'][^"\']*(?:entry-content|post-content|task-content|solution-content|gdz-content|content-area|single-content|article-body|reshenie|otvet|zadanie)[^"\']*["\'][^>]*>(.*?)</(?:article|div|main)>',
         cleaned_html,
         re.IGNORECASE | re.DOTALL,
     )
     scope_html = main_match.group(1) if main_match else cleaned_html
 
-    # Ищем именно картинки решения (отбрасываем ракеты/иконки/баннеры/модалки)
+    # Извлекаем картинки именно из области решения
     img_tags = re.findall(r"<img\b[^>]*>", scope_html, re.IGNORECASE)
-    images: list[str] = []
     bad_tokens = (
         "logo", "icon", "avatar", "banner", "favicon", "emoji",
         "cover", "oblozh", "uchebnik", "book", "thumb", "sprite",
         "reklama", "ads", "rocket", "raketa", "promo", "gift", "modal", "login", "vk_"
     )
-    good_tokens = ("reshen", "otvet", "gdz", "task", "zadanie", "nomer", "solution", "answer", "img", "upload", "media")
+    good_tokens = ("reshen", "otvet", "gdz", "task", "zadanie", "nomer", "solution", "answer", "img", "upload", "media", "num")
 
     scored_imgs: list[tuple[int, str]] = []
     for tag in img_tags:
@@ -1364,7 +1363,7 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str) 
         if raw_img.startswith("//"):
             full_img = "https:" + raw_img
         elif raw_img.startswith("/"):
-            full_img = "https://gdz-raketa.ru" + raw_img
+            full_img = f"https://{domain}{raw_img}"
         elif raw_img.startswith("http"):
             full_img = raw_img
         else:
@@ -1386,11 +1385,12 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str) 
     scored_imgs.sort(key=lambda x: x[0], reverse=True)
     images = [u for _, u in scored_imgs[:3]]
 
-    # Чистим текст от мусора сайтов ГДЗ (автор, формы жалоб, подписки, логины, реклама)
+    # Чистим текст от мусора сайтов ГДЗ
     junk_phrases = (
         "готовые домашние задания",
         "гдз-ракета",
         "gdz-raketa",
+        "gdz.top",
         "выберите номер",
         "поделиться",
         "навигация по записям",
@@ -1447,7 +1447,6 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str) 
         low_p = plain.lower()
         if any(jp in low_p for jp in junk_phrases):
             continue
-        # Отсекаем строки со скобками JS/кода
         if low_p.count("{") + low_p.count("}") + low_p.count(";") >= 3:
             continue
         if plain not in seen_lines:
@@ -1459,6 +1458,111 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str) 
         solution_text = solution_text[:2500].rsplit("\n", 1)[0].strip()
 
     return solution_text, images
+
+
+async def _scrape_gdz_domain(session: aiohttp.ClientSession, domain: str, subject: str, grade: str, task_num: str) -> dict | None:
+    slugs = _subject_to_slugs(subject)
+    task_digits = re.sub(r"[^0-9a-zA-Zа-яА-Я_-]", "", task_num)
+    candidate_books: list[str] = []
+
+    for sl in slugs:
+        for section_url in (
+            f"https://{domain}/{sl}/{grade}-klass/",
+            f"https://{domain}/{grade}-klass/{sl}/",
+            f"https://{domain}/gdz/{grade}-klass/{sl}/",
+            f"https://{domain}/{sl}-{grade}-klass/",
+        ):
+            try:
+                async with session.get(section_url) as resp:
+                    if resp.status != 200:
+                        continue
+                    s_html = await resp.text(errors="ignore")
+                    links = re.findall(
+                        rf'href=["\'](https?://(?:www\.)?{re.escape(domain)}/[^"\'#\s]+|/[^"\'#\s]+)["\']',
+                        s_html,
+                        re.IGNORECASE,
+                    )
+                    for lnk in links:
+                        full_lnk = lnk if lnk.startswith("http") else f"https://{domain}{lnk}"
+                        low_l = full_lnk.lower()
+                        if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg", "#")):
+                            continue
+                        if (sl in low_l or f"{grade}-klass" in low_l or grade in low_l) and full_lnk.rstrip("/") != section_url.rstrip("/"):
+                            if full_lnk not in candidate_books:
+                                candidate_books.append(full_lnk)
+            except Exception:
+                continue
+
+    if not candidate_books:
+        search_q = f"{subject} {grade} класс"
+        for base_u, params in (
+            (f"https://{domain}/", {"s": search_q}),
+            (f"https://{domain}/index.php", {"do": "search", "subaction": "search", "story": search_q}),
+        ):
+            try:
+                async with session.get(base_u, params=params) as resp:
+                    if resp.status != 200:
+                        continue
+                    p_html = await resp.text(errors="ignore")
+                    links = re.findall(
+                        rf'href=["\'](https?://(?:www\.)?{re.escape(domain)}/[^"\'#\s]+|/[^"\'#\s]+)["\']',
+                        p_html,
+                        re.IGNORECASE,
+                    )
+                    for lnk in links:
+                        full_lnk = lnk if lnk.startswith("http") else f"https://{domain}{lnk}"
+                        low_l = full_lnk.lower()
+                        if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg")):
+                            continue
+                        if any(sl in low_l for sl in slugs) or f"{grade}-klass" in low_l:
+                            if full_lnk not in candidate_books:
+                                candidate_books.append(full_lnk)
+                    if candidate_books:
+                        break
+            except Exception:
+                continue
+
+    for book_url in candidate_books[:8]:
+        try:
+            async with session.get(book_url) as b_resp:
+                if b_resp.status != 200:
+                    continue
+                b_html = await b_resp.text(errors="ignore")
+
+                task_href_re = re.compile(
+                    rf'<a[^>]+href=["\']([^"\']+)["\'][^>]*>\s*(?:№\s*|упр\.?\s*|задание\s*|номер\s*)?{re.escape(task_num)}\s*</a>',
+                    re.IGNORECASE,
+                )
+                t_matches = task_href_re.findall(b_html)
+                if not t_matches:
+                    slug_href_re = re.compile(
+                        rf'href=["\']([^"\']*?(?:nomer|zadanie|uprazhnenie|task|num|/)?[-_]?{re.escape(task_digits)}/?)["\']',
+                        re.IGNORECASE,
+                    )
+                    t_matches = slug_href_re.findall(b_html)
+
+                target_urls: list[str] = []
+                for tm in t_matches:
+                    t_full = tm if tm.startswith("http") else f"https://{domain}{tm}"
+                    if t_full not in target_urls:
+                        target_urls.append(t_full)
+
+                for t_url in target_urls[:3]:
+                    try:
+                        async with session.get(t_url) as t_resp:
+                            if t_resp.status != 200:
+                                continue
+                            t_html = await t_resp.text(errors="ignore")
+                            sol_text, sol_imgs = _extract_task_solution_from_html(t_html, t_url, task_num, domain=domain)
+                            if sol_text or sol_imgs:
+                                return {"text": sol_text, "images": sol_imgs}
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+
+    return None
+
 
 async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | None:
     api_ans = await asyncio.to_thread(_search_gdzapi_sync, subject, grade, task_num)
@@ -1473,110 +1577,17 @@ async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | 
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "ru-RU,ru;q=0.9",
     }
-    slugs = _subject_to_slugs(subject)
-    task_digits = re.sub(r"[^0-9a-zA-Zа-яА-Я_-]", "", task_num)
     timeout = aiohttp.ClientTimeout(total=25, connect=8)
 
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            candidate_books: list[str] = []
-
-            for sl in slugs:
-                for section_url in (
-                    f"https://gdz-raketa.ru/{sl}/{grade}-klass/",
-                    f"https://gdz-raketa.ru/{grade}-klass/{sl}/",
-                    f"https://gdz-raketa.ru/gdz/{grade}-klass/{sl}/",
-                ):
-                    try:
-                        async with session.get(section_url) as resp:
-                            if resp.status != 200:
-                                continue
-                            s_html = await resp.text(errors="ignore")
-                            links = re.findall(
-                                r'href=["\'](https?://gdz-raketa\.ru/[^"\'#\s]+|/[^"\'#\s]+)["\']',
-                                s_html,
-                                re.IGNORECASE,
-                            )
-                            for lnk in links:
-                                full_lnk = lnk if lnk.startswith("http") else f"https://gdz-raketa.ru{lnk}"
-                                low_l = full_lnk.lower()
-                                if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg", "#")):
-                                    continue
-                                if (sl in low_l or f"{grade}-klass" in low_l) and full_lnk.rstrip("/") != section_url.rstrip("/"):
-                                    if full_lnk not in candidate_books:
-                                        candidate_books.append(full_lnk)
-                    except Exception:
-                        continue
-
-            if not candidate_books:
-                search_q = f"{subject} {grade} класс"
-                for base_u, params in (
-                    ("https://gdz-raketa.ru/", {"s": search_q}),
-                    ("https://gdz-raketa.ru/index.php", {"do": "search", "subaction": "search", "story": search_q}),
-                ):
-                    try:
-                        async with session.get(base_u, params=params) as resp:
-                            if resp.status != 200:
-                                continue
-                            p_html = await resp.text(errors="ignore")
-                            links = re.findall(
-                                r'href=["\'](https?://gdz-raketa\.ru/[^"\'#\s]+|/[^"\'#\s]+)["\']',
-                                p_html,
-                                re.IGNORECASE,
-                            )
-                            for lnk in links:
-                                full_lnk = lnk if lnk.startswith("http") else f"https://gdz-raketa.ru{lnk}"
-                                low_l = full_lnk.lower()
-                                if any(x in low_l for x in ("/wp-", ".css", ".js", ".png", ".jpg")):
-                                    continue
-                                if any(sl in low_l for sl in slugs) or f"{grade}-klass" in low_l:
-                                    if full_lnk not in candidate_books:
-                                        candidate_books.append(full_lnk)
-                            if candidate_books:
-                                break
-                    except Exception:
-                        continue
-
-            for book_url in candidate_books[:8]:
-                try:
-                    async with session.get(book_url) as b_resp:
-                        if b_resp.status != 200:
-                            continue
-                        b_html = await b_resp.text(errors="ignore")
-
-                        task_href_re = re.compile(
-                            rf'<a[^>]+href=["\']([^"\']+)["\'][^>]*>\s*(?:№\s*|упр\.?\s*|задание\s*|номер\s*)?{re.escape(task_num)}\s*</a>',
-                            re.IGNORECASE,
-                        )
-                        t_matches = task_href_re.findall(b_html)
-                        if not t_matches:
-                            slug_href_re = re.compile(
-                                rf'href=["\']([^"\']*?(?:nomer|zadanie|uprazhnenie|task|num|/)?[-_]?{re.escape(task_digits)}/?)["\']',
-                                re.IGNORECASE,
-                            )
-                            t_matches = slug_href_re.findall(b_html)
-
-                        target_urls: list[str] = []
-                        for tm in t_matches:
-                            t_full = tm if tm.startswith("http") else f"https://gdz-raketa.ru{tm}"
-                            if t_full not in target_urls:
-                                target_urls.append(t_full)
-
-                        for t_url in target_urls[:3]:
-                            try:
-                                async with session.get(t_url) as t_resp:
-                                    if t_resp.status != 200:
-                                        continue
-                                    t_html = await t_resp.text(errors="ignore")
-                                    sol_text, sol_imgs = _extract_task_solution_from_html(t_html, t_url, task_num)
-                                    if sol_text or sol_imgs:
-                                        return {"text": sol_text, "images": sol_imgs}
-                            except Exception:
-                                continue
-                except Exception:
-                    continue
+            # Сначала пробуем gdz.top, затем gdz-raketa.ru как запасной источник
+            for dom in ("gdz.top", "gdz-raketa.ru"):
+                res = await _scrape_gdz_domain(session, dom, subject, grade, task_num)
+                if res:
+                    return res
     except Exception as e:
-        logging.warning(f"Ошибка парсинга gdz-raketa.ru: {e}")
+        logging.warning(f"Ошибка парсинга ГДЗ: {e}")
 
     return None
 
