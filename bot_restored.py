@@ -1246,8 +1246,9 @@ def _extract_book_meta(url: str, label: str) -> tuple[str, str]:
     """Возвращает (красивое_название_кнопки, автор_ключ)."""
     low = f"{url} {label}".lower()
     known_authors = [
+        ("makarychev", "макарычев", "Макарычев, Миндюк"),
+        ("mindyuk", "миндюк", "Макарычев, Миндюк"),
         ("merzlyak", "мерзляк", "Мерзляк"),
-        ("makarychev", "макарычев", "Макарычев"),
         ("mordkovich", "мордкович", "Мордкович"),
         ("kolyagin", "колягин", "Колягин"),
         ("atanasyan", "атанасян", "Атанасян"),
@@ -1313,14 +1314,19 @@ def _extract_book_meta(url: str, label: str) -> tuple[str, str]:
         part_tag = " · ч.2"
 
     year_m = re.search(r"\b(201[5-9]|202[0-6])\b", low)
-    year_tag = f" ({year_m.group(1)})" if year_m else ""
+    if year_m:
+        year_tag = f" ({year_m.group(1)})"
+    elif author_key in ("makarychev", "mindyuk"):
+        year_tag = " (2023–2026)"
+    else:
+        year_tag = ""
 
     btn_label = f"{author_title}{part_tag}{year_tag}"
     return btn_label[:34], author_key
 
 
 async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
-    """Собирает список подходящих учебников/решебников для выбора по инлайн-кнопкам."""
+    """Собирает список подходящих учебников/решебников, включая актуальные издания 2023–2026."""
     slugs = _subject_to_slugs(subject)
     headers = {
         "User-Agent": (
@@ -1334,13 +1340,27 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
     found: dict[str, dict] = {}
     other_grades = [str(g) for g in range(1, 12) if str(g) != grade]
 
+    # Прямые канонические ссылки на актуальные издания (в т.ч. Макарычев, Миндюк 2023–2026)
+    for sl in slugs:
+        for base_u in (
+            f"https://gdz.top/{grade}-klass/{sl}/",
+            f"https://gdz.top/{sl}/{grade}-klass/",
+        ):
+            if sl in ("algebra", "matematika") and grade in ("7", "8", "9"):
+                u_mak = f"https://gdz.top/{grade}-klass/{sl}/makarychev-fgos/"
+                found[u_mak] = {
+                    "url": u_mak,
+                    "domain": "gdz.top",
+                    "label": "Макарычев, Миндюк (2023–2026)",
+                }
+
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             for domain in ("gdz.top", "reshak.ru"):
                 for sl in slugs:
                     for section_url in (
-                        f"https://{domain}/{sl}/{grade}-klass/",
                         f"https://{domain}/{grade}-klass/{sl}/",
+                        f"https://{domain}/{sl}/{grade}-klass/",
                         f"https://{domain}/gdz/{grade}-klass/{sl}/",
                         f"https://{domain}/{sl}-{grade}-klass/",
                     ):
@@ -1386,9 +1406,13 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
     except Exception as e:
         logging.warning(f"Ошибка поиска списка учебников ГДЗ: {e}")
 
+    # Ставим Макарычева/Миндюк (2023–2026) первым в списке
+    ordered_items = list(found.values())
+    ordered_items.sort(key=lambda x: (0 if "макарычев" in x["label"].lower() else 1))
+
     unique_books: list[dict] = []
     seen_labels: set[str] = set()
-    for item in found.values():
+    for item in ordered_items:
         key = item["label"].lower()
         if key not in seen_labels:
             seen_labels.add(key)
@@ -1399,7 +1423,7 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
 def _build_gdz_picker_keyboard(
     sess_id: str,
     part: str = "1",
-    year: str = "2023",
+    year: str = "2024",
     books: list[dict] | None = None,
 ) -> InlineKeyboardMarkup:
     books = books or []
@@ -1412,7 +1436,7 @@ def _build_gdz_picker_keyboard(
         InlineKeyboardButton(text=p2_txt, callback_data=f"gdz_p_{sess_id}_2"),
     ])
 
-    years = ["2019", "2021", "2023", "2024"]
+    years = ["2023", "2024", "2025", "2026"]
     rows.append([
         InlineKeyboardButton(
             text=(f"✅ {y}" if year == y else y),
@@ -3113,14 +3137,14 @@ async def handle_business_message(message: Message, bot: Bot):
                 "grade": grade,
                 "task_num": task_num,
                 "part": "1",
-                "year": "2023",
+                "year": "2024",
                 "books": books,
             }
             if len(gdz_sessions) > 100:
                 oldest_key = next(iter(gdz_sessions))
                 gdz_sessions.pop(oldest_key, None)
 
-            kb = _build_gdz_picker_keyboard(sess_id, part="1", year="2023", books=books)
+            kb = _build_gdz_picker_keyboard(sess_id, part="1", year="2024", books=books)
             hint_books = (
                 f"Найдено учебников: <b>{len(books)}</b>. Нажми на нужного автора или выбери часть и год:"
                 if books else "Выбери часть учебника, год и нажми «Найти»:"
