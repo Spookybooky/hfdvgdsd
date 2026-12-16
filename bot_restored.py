@@ -1547,6 +1547,31 @@ def _subject_to_slugs(subject: str) -> list[str]:
     return [slug] if slug else []
 
 
+def _clean_latex_and_junk(text: str) -> str:
+    # Убираем LaTeX-разметку: $...$, $$...$$, \text{...}, {\cdot}, \cdot, \times, \frac{a}{b} и т.д.
+    def _strip_math(m: re.Match) -> str:
+        inner = m.group(1)
+        inner = re.sub(r"\\text\{([^}]*)\}", r"\1", inner)
+        inner = re.sub(r"\\mathrm\{([^}]*)\}", r"\1", inner)
+        inner = re.sub(r"\\frac\{([^}]*)\}\{([^}]*)\}", r"(\1)/(\2)", inner)
+        inner = re.sub(r"\\sqrt\{([^}]*)\}", r"√(\1)", inner)
+        inner = inner.replace(r"{\cdot}", "·").replace(r"\cdot", "·").replace(r"\times", "×")
+        inner = inner.replace(r"\neq", "≠").replace(r"\leq", "≤").replace(r"\geq", "≥")
+        inner = inner.replace(r"\approx", "≈").replace(r"\pm", "±").replace(r"\infty", "∞")
+        inner = inner.replace("{", "").replace("}", "")
+        inner = re.sub(r"\\[a-zA-Z]+", "", inner)
+        return re.sub(r"\s+", " ", inner).strip()
+
+    text = re.sub(r"\$\$(.+?)\$\$", _strip_math, text, flags=re.DOTALL)
+    text = re.sub(r"\$([^$\n]+?)\$", _strip_math, text)
+    text = text.replace("$", "")
+    text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
+    text = re.sub(r"\\frac\{([^}]*)\}\{([^}]*)\}", r"(\1)/(\2)", text)
+    text = text.replace(r"{\cdot}", "·").replace(r"\cdot", "·").replace(r"\times", "×")
+    text = text.replace(r"\neq", "≠").replace(r"\leq", "≤").replace(r"\geq", "≥")
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
 def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, domain: str = "gdz.top") -> tuple[str, list[str]]:
     cleaned_html = re.sub(r"<script\b[^>]*>.*?</script>", " ", t_html, flags=re.IGNORECASE | re.DOTALL)
     cleaned_html = re.sub(r"<style\b[^>]*>.*?</style>", " ", cleaned_html, flags=re.IGNORECASE | re.DOTALL)
@@ -1557,7 +1582,7 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         flags=re.IGNORECASE | re.DOTALL,
     )
     cleaned_html = re.sub(
-        r'<div[^>]*class=["\'][^"\']*(?:sidebar|related|popular|other-books|books-list|comments|breadcrumb|nav-links|pagination|ya-adv|yandex|reklama|banner|modal|popup|login|auth|promo|gift|ads|ad-block)[^"\']*["\'][^>]*>.*?</div>',
+        r'<div[^>]*class=["\'][^"\']*(?:sidebar|related|popular|other-books|books-list|comments|breadcrumb|nav-links|pagination|ya-adv|yandex|reklama|banner|modal|popup|login|auth|promo|gift|ads|ad-block|telegram|tg-|social|share)[^"\']*["\'][^>]*>.*?</div>',
         " ",
         cleaned_html,
         flags=re.IGNORECASE | re.DOTALL,
@@ -1574,7 +1599,7 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
     bad_tokens = (
         "logo", "icon", "avatar", "banner", "favicon", "emoji",
         "cover", "oblozh", "uchebnik", "book", "thumb", "sprite",
-        "reklama", "ads", "rocket", "raketa", "promo", "gift", "modal", "login", "vk_"
+        "reklama", "ads", "rocket", "raketa", "promo", "gift", "modal", "login", "vk_", "tg_"
     )
     good_tokens = ("reshen", "otvet", "gdz", "task", "zadanie", "nomer", "solution", "answer", "img", "upload", "media", "num")
 
@@ -1627,13 +1652,17 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         "контрольные задания", "тренировочные упражнения", "грамматический тренажёр",
         "сборник грамматических", "глава ", "параграф ", "вернуться к содержанию",
         "условие.", "скриншот условия", "скриншот решения",
+        "помогло решение", "присоединяйтесь к телеграм", "мы подготовили для вас ответ",
+        "оставьте отзыв", "число 12 является постоянным коэффициентом",
     )
     junk_phrases = (
-        "готовые домашние задания", "gdz.top", "выберите номер", "поделиться",
-        "навигация по записям", "оставить комментарий", "вопрос — ответ",
-        "авторы:", "издательство:", "материал подготовила", "преподаватель по математике",
-        "конец страницы", "информация на этой странице была полезной", "голосов",
-        "нашли ошибку на сайте", "сообщить об ошибке", "с подпиской рекламы не будет",
+        "готовые домашние задания", "gdz.top", "@top_gdz", "телеграм-группе", "присоединиться",
+        "помогло решение?", "оставьте отзыв в комментариях", "мы подготовили для вас ответ",
+        "подробным объяснением домашего задания", "подробным объяснением домашнего задания",
+        "выберите номер", "поделиться", "навигация по записям", "оставить комментарий",
+        "вопрос — ответ", "авторы:", "издательство:", "материал подготовила",
+        "преподаватель по математике", "конец страницы", "информация на этой странице была полезной",
+        "голосов", "нашли ошибку на сайте", "сообщить об ошибке", "с подпиской рекламы не будет",
         "подключить", "поделитесь ответами с друзьями", "вам может быть интересно",
         "заполните форму", "отличается задание", "в задании есть ошибка",
         "неполный ответ", "комментарий:", "нажимая «отправить»",
@@ -1641,10 +1670,12 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         "для выполнения действия войдите на сайт", "премиум подписка в подарок",
         "получить подписку", "войдите удобным способом", "ваши данные в безопасности",
         "window.yacontextcb", "vk.widgets.comments", "function()", "settimeout(", "setinterval(",
-        "теперь определим, является ли эта зависимость прямой пропорциональностью",
+        "теперь определим, является ли эта зависимость",
         "это и есть искомая формула, которая выражает зависимость",
-        "наша формула", "в ней:", "s выступает в роли", "t выступает в роли",
+        "наша формула", "в ней:", "выступает в роли",
         "для решения задачи воспользуемся основной формулой",
+        "формула движения:", "по условию, скорость велосипедиста",
+        "называется зависимость между двумя переменными",
     )
 
     text_blocks = re.findall(
@@ -1658,6 +1689,7 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         link_cnt = len(re.findall(r"<a\b", blk, re.IGNORECASE))
         plain = re.sub(r"<[^>]+>", " ", blk)
         plain = html_lib.unescape(re.sub(r"\s+", " ", plain)).strip()
+        plain = _clean_latex_and_junk(plain)
         if len(plain) < 3 or len(plain) > 1200:
             continue
         if link_cnt >= 3 and len(plain) < 250:
@@ -1669,7 +1701,6 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
             continue
         if low_p.count("{") + low_p.count("}") + low_p.count(";") >= 3:
             continue
-        # Отсекаем строки, являющиеся склейкой или подстрокой уже добавленных строк
         if any(plain in ex or ex in plain for ex in seen_lines):
             continue
         seen_lines.add(plain)
