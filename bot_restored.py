@@ -130,6 +130,7 @@ def init_db():
         "ALTER TABLE user_settings ADD COLUMN ai_daily_date TEXT DEFAULT ''",
         "ALTER TABLE user_settings ADD COLUMN is_connected INTEGER DEFAULT 0",
         "ALTER TABLE user_settings ADD COLUMN last_conn_id TEXT DEFAULT ''",
+        "ALTER TABLE user_settings ADD COLUMN ai_status TEXT DEFAULT 'afk'",
     ]:
         try:
             cur.execute(col_sql)
@@ -239,6 +240,12 @@ COMMAND_CATEGORIES = {
                 "syntax": ".autoreply on / off",
                 "desc": "Включает или выключает помощника, который общается с собеседниками, пока тебя нет.",
                 "example": ".autoreply on"
+            },
+            "status_ai": {
+                "btn": "📡 Статус для автоответчика",
+                "syntax": ".status afk / online",
+                "desc": "Переключает статус для автоответчика: в статусе AFK бот отвечает собеседникам, в статусе Онлайн — молчит.",
+                "example": ".status afk"
             },
             "prompt": {
                 "btn": "📝 Характер и промпт ИИ",
@@ -441,10 +448,19 @@ PERSONAS = {
             "Общайся живо, с лёгким юмором и интересом к собеседнику на русском языке (1–3 коротких предложения), "
             "поддерживай беседу, без звёздочек ** или *."
         )
+    },
+    "romantic": {
+        "title": "💖 Романтик",
+        "prompt": (
+            "Ты очень тёплый, нежный, ласковый и душевный собеседник-помощник в личной переписке (не сам владелец). "
+            "Общайся мягко, искренне и по-человечески, делай ненавязчивые, тёплые и естественные комплименты, "
+            "поддерживай человека добрыми словами и тёплыми эмодзи ✨🌸💫 (1–3 коротких предложения на русском языке). "
+            "Без фальши, слащавого пафоса и без звёздочек ** или *."
+        )
     }
 }
 
-PERSONA_ORDER = ["default", "anime", "strict", "musk"]
+PERSONA_ORDER = ["default", "anime", "strict", "musk", "romantic"]
 TROLL_STYLES = ("anime", "boomer", "caps", "goblin", "drama")
 
 
@@ -528,7 +544,7 @@ def _today_str() -> str:
 async def get_user_settings(owner_id: int) -> dict:
     row = await db_fetchone(
         "SELECT notify_deleted, notify_edited, ai_autoreply, ai_idle_sec, ai_persona, custom_prompt, "
-        "trial_started_at, sub_until, ai_quota, ai_daily_used, ai_daily_date, is_connected, last_conn_id "
+        "trial_started_at, sub_until, ai_quota, ai_daily_used, ai_daily_date, is_connected, last_conn_id, ai_status "
         "FROM user_settings WHERE owner_id = ?",
         (owner_id,)
     )
@@ -537,8 +553,8 @@ async def get_user_settings(owner_id: int) -> dict:
     if not row:
         await db_execute(
             "INSERT OR IGNORE INTO user_settings "
-            "(owner_id, trial_started_at, sub_until, ai_quota, ai_daily_used, ai_daily_date, is_connected, last_conn_id) "
-            "VALUES (?, ?, 0, ?, 0, ?, 0, '')",
+            "(owner_id, trial_started_at, sub_until, ai_quota, ai_daily_used, ai_daily_date, is_connected, last_conn_id, ai_status) "
+            "VALUES (?, ?, 0, ?, 0, ?, 0, '', 'afk')",
             (owner_id, now_ts, WELCOME_AI_BONUS, today)
         )
         return {
@@ -555,6 +571,7 @@ async def get_user_settings(owner_id: int) -> dict:
             "ai_daily_date": today,
             "is_connected": False,
             "last_conn_id": "",
+            "ai_status": "afk",
         }
 
     trial_started = float(row[6] or 0.0)
@@ -588,6 +605,7 @@ async def get_user_settings(owner_id: int) -> dict:
         "ai_daily_date": daily_date,
         "is_connected": bool(row[11]),
         "last_conn_id": row[12] or "",
+        "ai_status": (row[13] if len(row) > 13 and row[13] in ("afk", "online") else "afk"),
     }
 
 
@@ -597,7 +615,7 @@ async def update_user_setting(owner_id: int, field: str, value):
         "notify_deleted", "notify_edited", "ai_autoreply",
         "ai_idle_sec", "ai_persona", "custom_prompt",
         "trial_started_at", "sub_until", "ai_quota",
-        "ai_daily_used", "ai_daily_date", "is_connected", "last_conn_id"
+        "ai_daily_used", "ai_daily_date", "is_connected", "last_conn_id", "ai_status"
     }
     if field not in allowed:
         return
@@ -1177,10 +1195,50 @@ async def generate_groq_autoreply_response(messages: list[dict], max_tokens: int
 
     return None
 
+chat_gender_scores: dict[int, dict[str, int]] = {}
+
+_FEM_MARKERS_RE = re.compile(
+    r"\b(?:я\s+(?:сделала|пришла|ушла|пошла|сказала|написала|подумала|решила|устала|забыла|поняла|смогла|хотела|была|стала|взяла|видела|знала|читала|смотрела|гуляла|спала|ела|купила|нашла|потеряла|прочитала|обиделась|расстроилась|обрадовалась|согласна|готова|занята|свободна|рада|уверена|дома\s+была|сама)|меня\s+зовут\s+(?:соня|аня|анна|маша|мария|катя|екатерина|даша|дарья|лиза|елизавета|настя|анастасия|вика|виктория|полина|алина|ксюша|ксения|юля|юлия|оля|ольга|лена|елена|таня|татьяна|ира|ирина|света|светлана|наташа|наталья|диана|леря|валерия|кристина|алиса|милана|софия|ева|кира|вероника|карина|яна|арина|ульяна|варвара|варя)|я\s+девочка|я\s+девушка)\b",
+    re.IGNORECASE,
+)
+_MASC_MARKERS_RE = re.compile(
+    r"\b(?:я\s+(?:сделал|пришёл|пришел|ушёл|ушел|пошёл|пошел|сказал|написал|подумал|решил|устал|забыл|понял|смог|хотел|был|стал|взял|видел|знал|читал|смотрел|гулял|спал|ел|купил|нашёл|нашел|потерял|прочитал|обиделся|расстроился|обрадовался|согласен|готов|занят|свободен|рад|уверен|сам)|я\s+парень|я\s+мальчик|я\s+мужчина)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_and_update_sender_gender(chat_id: int, text: str) -> str:
+    scores = chat_gender_scores.setdefault(chat_id, {"f": 0, "m": 0})
+    scores["f"] += len(_FEM_MARKERS_RE.findall(text))
+    scores["m"] += len(_MASC_MARKERS_RE.findall(text))
+    if scores["f"] >= 1 and scores["f"] > scores["m"]:
+        return "female"
+    if scores["m"] >= 1 and scores["m"] > scores["f"]:
+        return "male"
+    return "unknown"
+
+
 async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: str) -> str | None:
     cfg = await get_user_settings(owner_id)
     persona_cfg = PERSONAS.get(cfg["ai_persona"], PERSONAS["default"])
     base_prompt = cfg["custom_prompt"].strip() if cfg["custom_prompt"].strip() else persona_cfg["prompt"]
+
+    gender = _detect_and_update_sender_gender(chat_id, user_text)
+    if gender == "female":
+        gender_instruction = (
+            "\n6. ПОЛ СОБЕСЕДНИКА: собеседник — девушка/девочка (пишет от женского лица). "
+            "Обязательно обращайся к ней в женском роде (например: «сделала», «устала», «молодец», «умница», «тебе», о ней — «она», а не «он»)."
+        )
+    elif gender == "male":
+        gender_instruction = (
+            "\n6. ПОЛ СОБЕСЕДНИКА: собеседник — парень/мужчина (пишет от мужского лица). "
+            "Обязательно обращайся к нему в мужском роде (например: «сделал», «устал», «красавчик», о нём — «он», а не «она»)."
+        )
+    else:
+        gender_instruction = (
+            "\n6. Определяй пол собеседника по окончаниям его глаголов и прилагательных в истории переписки: "
+            "если пишет от женского лица — обращайся в женском роде («она», женские окончания), если от мужского — в мужском."
+        )
 
     dialog_rules = (
         "\n\nПРАВИЛА ДИАЛОГА:\n"
@@ -1190,6 +1248,7 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
         "3. НИКОГДА не пиши код и скрипты (ни для Roblox, ни на любом языке программирования). Если просят код или скрипт — коротко откажи.\n"
         "4. Без звёздочек (** или *).\n"
         "5. На прямые угрозы или незаконные запросы отвечай спокойно и нейтрально без поддержки."
+        + gender_instruction
     )
     system_prompt = base_prompt + dialog_rules
 
@@ -1547,25 +1606,63 @@ def _subject_to_slugs(subject: str) -> list[str]:
     return [slug] if slug else []
 
 
+_SUPERSCRIPT_MAP = str.maketrans("0123456789+-=()nmkxyzab", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿᵐᵏˣʸᶻᵃᵇ")
+
+
+def _format_exponents(expr: str) -> str:
+    def _to_sup(m: re.Match) -> str:
+        raw_exp = m.group(1) if m.group(1) is not None else m.group(2)
+        if not raw_exp:
+            return ""
+        if all(ch in "0123456789+-=()nmkxyzab" for ch in raw_exp):
+            return raw_exp.translate(_SUPERSCRIPT_MAP)
+        return f"^({raw_exp})"
+
+    return re.sub(r"\^(?:\{([^}]+)\}|([0-9a-zA-Z+-]+))", _to_sup, expr)
+
+
 def _clean_latex_and_junk(text: str) -> str:
     text = text.replace("\u00a0", " ")
-    # Заменяем экранированные и обычные LaTeX-операторы на нормальные символы
+
+    def _strip_math(m: re.Match) -> str:
+        inner = m.group(1)
+        inner = re.sub(r"\\text\{([^}]*)\}", r"\1", inner)
+        inner = re.sub(r"\\mathrm\{([^}]*)\}", r"\1", inner)
+        inner = re.sub(r"\\mathbf\{([^}]*)\}", r"\1", inner)
+        inner = re.sub(r"\\frac\{([^}]*)\}\{([^}]*)\}", r"(\1)/(\2)", inner)
+        inner = re.sub(r"\\sqrt\{([^}]*)\}", r"√(\1)", inner)
+        inner = _format_exponents(inner)
+        inner = inner.replace(r"{\cdot}", "·").replace(r"\cdot", "·").replace(r"\times", "×")
+        inner = inner.replace(r"\neq", "≠").replace(r"\ne", "≠").replace(r"\leq", "≤").replace(r"\le", "≤")
+        inner = inner.replace(r"\geq", "≥").replace(r"\ge", "≥").replace(r"\approx", "≈").replace(r"\pm", "±")
+        inner = inner.replace(r"\left", "").replace(r"\right", "")
+        inner = re.sub(r"\\[a-zA-Z]+", " ", inner)
+        inner = inner.replace("{", "").replace("}", "")
+        return re.sub(r"\s+", " ", inner).strip()
+
+    text = re.sub(r"\$\$(.+?)\$\$", _strip_math, text, flags=re.DOTALL)
+    text = re.sub(r"\$([^$\n]+?)\$", _strip_math, text)
+    text = text.replace("$", "")
+
     replacements = [
-        (r"\\neq|\neq|\ne|neq", " ≠ "),
-        (r"\\cdot|\cdot|cdot", " · "),
-        (r"\\times|\times|times", " × "),
-        (r"\\leq|\\le|\leq|\le", " ≤ "),
-        (r"\\geq|\\ge|\geq|\ge", " ≥ "),
-        (r"\\approx|\approx", " ≈ "),
-        (r"\\pm|\pm", " ± "),
+        (r"\\neq|\\ne(?![a-zA-Z])", " ≠ "),
+        (r"\{\\cdot\}|\\cdot(?![a-zA-Z])", " · "),
+        (r"\\times(?![a-zA-Z])", " × "),
+        (r"\\leq|\\le(?![a-zA-Z])", " ≤ "),
+        (r"\\geq|\\ge(?![a-zA-Z])", " ≥ "),
+        (r"\\approx(?![a-zA-Z])", " ≈ "),
+        (r"\\pm(?![a-zA-Z])", " ± "),
         (r"\\left|\\right", ""),
-        (r"\text\{([^}]*)\}", r"\1"),
-        (r"\mathrm\{([^}]*)\}", r"\1"),
-        (r"\mathbf\{([^}]*)\}", r"\1"),
-        (r"\[a-zA-Z]+", " "),
+        (r"\\text\{([^}]*)\}", r"\1"),
+        (r"\\mathrm\{([^}]*)\}", r"\1"),
+        (r"\\mathbf\{([^}]*)\}", r"\1"),
+        (r"\\frac\{([^}]*)\}\{([^}]*)\}", r"(\1)/(\2)"),
+        (r"\\sqrt\{([^}]*)\}", r"√(\1)"),
+        (r"\\[a-zA-Z]+", " "),
     ]
     for pat, rep in replacements:
         text = re.sub(pat, rep, text)
+    text = _format_exponents(text)
     text = text.replace("{", "").replace("}", "")
     text = re.sub(r"\s+", " ", text)
     return text.strip()
@@ -1732,9 +1829,38 @@ async def _fetch_task_from_book_url(
     part: str | None = None,
 ) -> dict | None:
     task_digits = re.sub(r"[^0-9a-zA-Zа-яА-Я_-]", "", task_num)
+    base_b = book_url.rstrip("/")
+
+    # 1. Пробуем прямые канонические ссылки на номер (в т.ч. gdz.top/7-klass/algebra/makarychev-fgos/297/)
+    direct_candidates: list[str] = []
+    if task_digits:
+        if part:
+            direct_candidates.extend([
+                f"{base_b}/chast-{part}/{task_digits}/",
+                f"{base_b}/{task_digits}-nom-{part}/",
+                f"{base_b}/{part}-{task_digits}/",
+            ])
+        direct_candidates.extend([
+            f"{base_b}/{task_digits}/",
+            f"{base_b}/nomer-{task_digits}/",
+            f"{base_b}/zadanie-{task_digits}/",
+            f"{base_b}/uprazhnenie-{task_digits}/",
+        ])
+
+    for d_url in direct_candidates:
+        try:
+            async with session.get(d_url) as t_resp:
+                if t_resp.status == 200:
+                    t_html = await t_resp.text(errors="ignore")
+                    sol_text, sol_imgs = _extract_task_solution_from_html(t_html, d_url, task_num, domain=domain)
+                    if sol_text or sol_imgs:
+                        return {"text": sol_text, "images": sol_imgs, "source_url": d_url, "domain": domain}
+        except Exception:
+            continue
+
+    # 2. Парсим оглавление учебника и ищем ссылку с текстом номера (учитывая вложенные теги)
     urls_to_try = [book_url]
     if part:
-        base_b = book_url.rstrip("/")
         urls_to_try.insert(0, f"{base_b}/chast-{part}/")
         urls_to_try.insert(1, f"{base_b}/part-{part}/")
 
@@ -1745,11 +1871,12 @@ async def _fetch_task_from_book_url(
                     continue
                 b_html = await b_resp.text(errors="ignore")
 
-                task_href_re = re.compile(
-                    rf'<a[^>]+href=["\']([^"\']+)["\'][^>]*>\s*(?:№\s*|упр\.?\s*|задание\s*|номер\s*)?{re.escape(task_num)}\s*</a>',
-                    re.IGNORECASE,
-                )
-                t_matches = task_href_re.findall(b_html)
+                t_matches: list[str] = []
+                for href_val, inner_html in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', b_html, re.IGNORECASE | re.DOTALL):
+                    inner_txt = re.sub(r"<[^>]+>", "", inner_html).strip()
+                    if re.fullmatch(rf"(?:№\s*|упр\.?\s*|задание\s*|номер\s*)?{re.escape(task_num)}", inner_txt, re.IGNORECASE):
+                        t_matches.append(href_val)
+
                 if not t_matches and task_digits:
                     bound_pat = rf"(?<![0-9]){re.escape(task_digits)}(?![0-9])" if task_digits.isdigit() else re.escape(task_digits)
                     slug_href_re = re.compile(
@@ -1761,14 +1888,15 @@ async def _fetch_task_from_book_url(
                 target_urls: list[str] = []
                 for tm in t_matches:
                     t_full = html_lib.unescape(tm if tm.startswith("http") else f"https://{domain}{tm}")
+                    t_clean = t_full.split("#")[0]
                     if part:
                         other_p = "2" if part == "1" else "1"
-                        if re.search(rf"(?:chast|part|ch)[-_]?{other_p}(?:[^0-9]|$)", t_full.lower()):
+                        if re.search(rf"(?:chast|part|ch)[-_]?{other_p}(?:[^0-9]|$)", t_clean.lower()):
                             continue
-                    if t_full not in target_urls:
-                        target_urls.append(t_full)
+                    if t_clean not in target_urls:
+                        target_urls.append(t_clean)
 
-                for t_url in target_urls[:3]:
+                for t_url in target_urls[:4]:
                     try:
                         async with session.get(t_url) as t_resp:
                             if t_resp.status != 200:
@@ -1873,10 +2001,15 @@ def build_categories_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_category_commands_keyboard(cat_key: str) -> InlineKeyboardMarkup:
+EXPERIMENTAL_CMD_KEYS = {"gdz", "status_ai"}
+
+
+def build_category_commands_keyboard(cat_key: str, viewer_id: int | None = None) -> InlineKeyboardMarkup:
     cat = COMMAND_CATEGORIES[cat_key]
     rows = []
     for cmd_key, cmd_info in cat["commands"].items():
+        if cmd_key in EXPERIMENTAL_CMD_KEYS and viewer_id != PRIMARY_ADMIN_ID:
+            continue
         rows.append([InlineKeyboardButton(
             text=cmd_info["btn"],
             callback_data=f"cmdinfo_{cat_key}_{cmd_key}"
@@ -1979,14 +2112,20 @@ async def build_settings_keyboard(owner_id: int) -> InlineKeyboardMarkup:
     ai_ready = "" if has_any_ai else " (не задан API-ключ)"
     persona_title = PERSONAS[cfg["ai_persona"]]["title"]
 
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [InlineKeyboardButton(text=f"🗑 Уведомления об удалении: {del_status}", callback_data="cfg_toggle_deleted")],
         [InlineKeyboardButton(text=f"✏️ Уведомления об изменении: {edit_status}", callback_data="cfg_toggle_edited")],
         [InlineKeyboardButton(text=f"🤖 Автоответчик: {ai_status}{ai_ready}", callback_data="cfg_toggle_ai")],
+    ]
+    if owner_id == PRIMARY_ADMIN_ID:
+        st_lbl = "💤 AFK (отвечает)" if cfg["ai_status"] == "afk" else "🟢 Онлайн (молчит)"
+        rows.append([InlineKeyboardButton(text=f"📡 Статус автоответчика: {st_lbl}", callback_data="cfg_toggle_aistatus")])
+    rows.extend([
         [InlineKeyboardButton(text=f"🎭 Характер автоответчика: {persona_title}", callback_data="cfg_cycle_persona")],
         [InlineKeyboardButton(text=f"⏱ Задержка ИИ: {cfg['ai_idle_sec']} сек", callback_data="cfg_cycle_idle")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="open_main_menu")]
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.message(Command("start", "settings", "commands", "tariffs", "pay", "connect"))
@@ -2437,7 +2576,7 @@ async def handle_menu_and_settings(callback: CallbackQuery):
             f"<b>{cat['title']}</b>\n"
             f"<i>{cat['desc']}</i>\n\n"
             f"Нажми на нужную команду, чтобы открыть её описание и пример:",
-            reply_markup=build_category_commands_keyboard(cat_key),
+            reply_markup=build_category_commands_keyboard(cat_key, viewer_id=owner_id),
             parse_mode="HTML"
         )
         await callback.answer()
@@ -2488,6 +2627,12 @@ async def handle_menu_and_settings(callback: CallbackQuery):
             await callback.answer("⚠️ Не задан API-ключ для автоответчика!", show_alert=True)
             return
         await update_user_setting(owner_id, "ai_autoreply", 0 if cfg["ai_autoreply"] else 1)
+    elif data == "cfg_toggle_aistatus":
+        if owner_id != PRIMARY_ADMIN_ID:
+            await callback.answer("⛔ Доступно только администратору.", show_alert=True)
+            return
+        nxt_st = "online" if cfg["ai_status"] == "afk" else "afk"
+        await update_user_setting(owner_id, "ai_status", nxt_st)
     elif data == "cfg_cycle_persona":
         cur_p = cfg["ai_persona"]
         nxt_p = PERSONA_ORDER[(PERSONA_ORDER.index(cur_p) + 1) % len(PERSONA_ORDER)]
@@ -3229,6 +3374,25 @@ async def handle_business_message(message: Message, bot: Bot):
                 logging.warning(f"Не удалось показать кнопки ГДЗ: {e}")
             return
 
+        elif text_lower.startswith(".status") and user_id == PRIMARY_ADMIN_ID:
+            parts = text_lower.split(maxsplit=1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if arg in ("afk", "афк", "away", "off"):
+                await update_user_setting(owner_id, "ai_status", "afk")
+                await send_business_reply(message, "💤 Статус автоответчика: <b>AFK</b> (бот отвечает собеседникам).", parse_mode="HTML")
+            elif arg in ("online", "онлайн", "on"):
+                await update_user_setting(owner_id, "ai_status", "online")
+                await send_business_reply(message, "🟢 Статус автоответчика: <b>Онлайн</b> (бот не отвечает собеседникам).", parse_mode="HTML")
+            else:
+                cur_lbl = "💤 AFK (бот отвечает)" if cfg["ai_status"] == "afk" else "🟢 Онлайн (бот молчит)"
+                await send_business_reply(
+                    message,
+                    f"📡 Текущий статус автоответчика: <b>{cur_lbl}</b>\n"
+                    f"Переключить: <code>.status afk</code> или <code>.status online</code>",
+                    parse_mode="HTML"
+                )
+            return
+
         elif text_lower.startswith(".autoreply"):
             parts = text_lower.split(maxsplit=1)
             arg = parts[1].strip() if len(parts) > 1 else ""
@@ -3633,7 +3797,8 @@ async def handle_business_message(message: Message, bot: Bot):
             parse_mode="HTML"
         )
 
-    if user_id != owner_id and text and cfg["ai_autoreply"]:
+    ai_status_allows = True if owner_id != PRIMARY_ADMIN_ID else (cfg["ai_status"] == "afk")
+    if user_id != owner_id and text and cfg["ai_autoreply"] and ai_status_allows:
         idle_sec = max(0, int(cfg["ai_idle_sec"]))
         last_seen_chat = last_owner_seen.get((owner_id, chat_id), last_owner_seen.get(owner_id, 0.0))
         idle_in_chat = (now_ts - last_seen_chat) if last_seen_chat > 0 else float(idle_sec)
