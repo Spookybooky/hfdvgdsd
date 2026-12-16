@@ -1548,11 +1548,26 @@ def _subject_to_slugs(subject: str) -> list[str]:
 
 
 def _clean_latex_and_junk(text: str) -> str:
-    # Убираем только явный мусор разметки/сайта, но сохраняем математику и формулы
     text = text.replace("\u00a0", " ")
-    text = re.sub(r"\s*\{\\cdot\}\s*", " · ", text)
-    text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
-    text = re.sub(r"[ \t]+", " ", text)
+    # Заменяем экранированные и обычные LaTeX-операторы на нормальные символы
+    replacements = [
+        (r"\\neq|\neq|\ne|neq", " ≠ "),
+        (r"\\cdot|\cdot|cdot", " · "),
+        (r"\\times|\times|times", " × "),
+        (r"\\leq|\\le|\leq|\le", " ≤ "),
+        (r"\\geq|\\ge|\geq|\ge", " ≥ "),
+        (r"\\approx|\approx", " ≈ "),
+        (r"\\pm|\pm", " ± "),
+        (r"\\left|\\right", ""),
+        (r"\text\{([^}]*)\}", r"\1"),
+        (r"\mathrm\{([^}]*)\}", r"\1"),
+        (r"\mathbf\{([^}]*)\}", r"\1"),
+        (r"\[a-zA-Z]+", " "),
+    ]
+    for pat, rep in replacements:
+        text = re.sub(pat, rep, text)
+    text = text.replace("{", "").replace("}", "")
+    text = re.sub(r"\s+", " ", text)
     return text.strip()
 
 
@@ -1638,7 +1653,7 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         "помогло решение", "присоединяйтесь к телеграм", "мы подготовили для вас ответ",
         "оставьте отзыв", "число 12 является постоянным коэффициентом",
         "для решения задачи воспользуемся", "теперь определим, является ли эта зависимость",
-        "это и есть искомая формула",
+        "это и есть искомая формула", "формула движения:", "по условию,",
     )
     junk_phrases = (
         "готовые домашние задания", "gdz.top", "@top_gdz", "телеграм-группе", "присоединиться",
@@ -1657,7 +1672,6 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         "window.yacontextcb", "vk.widgets.comments", "function()", "settimeout(", "setinterval(",
     )
 
-    # Берём только конечные текстовые теги (<p>, <li>, <td>), чтобы не тащить гигантские обёрточные <div> с дублями
     leaf_blocks = re.findall(
         r'<(?:p|li|td|h[1-6])[^>]*>(.*?)</(?:p|li|td|h[1-6])>',
         scope_html,
@@ -1671,7 +1685,6 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         plain = re.sub(r"<[^>]+>", " ", blk)
         plain = html_lib.unescape(re.sub(r"\s+", " ", plain)).strip()
         plain = _clean_latex_and_junk(plain)
-        # Убираем лишние $ вокруг коротких выражений для читаемого вида в Telegram
         plain = re.sub(r"\$([^$]{1,80})\$", r"\1", plain)
         if len(plain) < 2 or len(plain) > 650:
             continue
@@ -1685,17 +1698,15 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         if low_p.count("{") + low_p.count("}") + low_p.count(";") >= 4:
             continue
 
-        # Извлекаем ключевые слова/числа/формулы для отсечения пересказов одного и того же шага
         tokens = set(re.findall(r"[a-zа-яё0-9]+", low_p))
         if not tokens:
             continue
 
-        # Если строка — чистая формула (например "s = 12t" или "s = 12 · t"), не выкидываем её из-за совпадения букв s/t/12
         is_pure_formula = len(plain) <= 30 and ("=" in plain or "·" in plain)
         if not is_pure_formula:
             is_duplicate_rephrase = False
             for prev_tokens in seen_formulas_or_facts:
-                if len(tokens & prev_tokens) >= max(5, int(0.75 * len(tokens))):
+                if len(tokens & prev_tokens) >= max(4, int(0.65 * len(tokens))):
                     is_duplicate_rephrase = True
                     break
             if is_duplicate_rephrase:
@@ -1707,8 +1718,8 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         extracted_lines.append(plain)
 
     solution_text = "\n".join(extracted_lines).strip()
-    if len(solution_text) > 1200:
-        solution_text = solution_text[:1200].rsplit("\n", 1)[0].strip()
+    if len(solution_text) > 1000:
+        solution_text = solution_text[:1000].rsplit("\n", 1)[0].strip()
 
     return solution_text, images
 
