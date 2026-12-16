@@ -1442,9 +1442,15 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
                                         continue
                                     if any(re.search(rf"(?:^|[^0-9]){og}[-_]?klass", low_l) for og in other_grades):
                                         continue
-                                    has_grade = bool(re.search(rf"(?:^|[^0-9]){re.escape(grade)}[-_]?klass", low_l))
-                                    has_slug = any(s in low_l for s in slugs if s)
-                                    if not (has_grade and has_slug):
+                                    if any(re.search(rf"(?:^|[^0-9]){og}(?:klass|kl)", low_l) for og in other_grades):
+                                        continue
+                                    has_grade = bool(
+                                        re.search(rf"(?:^|[^0-9]){re.escape(grade)}[-_]?klass", low_l)
+                                        or re.search(rf"(?:^|[^0-9]){re.escape(grade)}(?:klass|kl)", low_l)
+                                        or (f"/{grade}/" in low_l)
+                                    )
+                                    has_slug = any(s in low_l for s in slugs if s) or (f"/{grade}-klass/" in low_l)
+                                    if not (has_grade or has_slug):
                                         continue
 
                                     clean_lbl = html_lib.unescape(re.sub(r"<[^>]+>", " ", raw_lbl))
@@ -1573,19 +1579,20 @@ def _search_gdzapi_sync(subject: str, grade: str, task_num: str) -> str | None:
 _SUBJECT_SLUGS = {
     "матем": ["matematika", "algebra", "geometriya"],
     "алгебр": ["algebra", "matematika"],
-    "геометр": ["geometriya", "matematika"],
-    "русск": ["russkij-yazyk", "russkiy-yazyk"],
-    "англ": ["anglijskij-yazyk", "angliyskiy-yazyk"],
-    "физик": ["fizika"],
-    "хими": ["himiya", "khimiya"],
-    "биолог": ["biologiya"],
-    "истор": ["istoriya"],
-    "общество": ["obshchestvoznanie"],
-    "географ": ["geografiya"],
-    "информат": ["informatika"],
-    "литерат": ["literatura"],
-    "немец": ["nemetskij-yazyk", "nemeckij-yazyk"],
-    "франц": ["francuzskij-yazyk"],
+    "геометр": ["geometriya", "geometry", "matematika"],
+    "русск": ["russkij-yazyk", "russkiy-yazyk", "russkii-yazyk", "rus"],
+    "англ": ["anglijskij-yazyk", "angliyskiy-yazyk", "english"],
+    "физик": ["fizika", "physics"],
+    "хими": ["himiya", "khimiya", "chemistry"],
+    "биолог": ["biologiya", "biology"],
+    "истор": ["istoriya", "history"],
+    "общество": ["obshchestvoznanie", "obshhestvoznanie", "obshestvoznanie"],
+    "географ": ["geografiya", "geography"],
+    "информат": ["informatika", "informatics"],
+    "литерат": ["literatura", "literature"],
+    "немец": ["nemetskij-yazyk", "nemeckij-yazyk", "deutsch"],
+    "франц": ["francuzskij-yazyk", "francuzskiy-yazyk", "french"],
+    "окруж": ["okruzhayushchij-mir", "okruzhayushiy-mir", "okruzh"],
 }
 
 
@@ -1845,6 +1852,9 @@ async def _fetch_task_from_book_url(
             f"{base_b}/nomer-{task_digits}/",
             f"{base_b}/zadanie-{task_digits}/",
             f"{base_b}/uprazhnenie-{task_digits}/",
+            f"{base_b}/upr-{task_digits}/",
+            f"{base_b}/paragraf-{task_digits}/",
+            f"{base_b}/vopros-{task_digits}/",
         ])
 
     for d_url in direct_candidates:
@@ -1874,7 +1884,7 @@ async def _fetch_task_from_book_url(
                 t_matches: list[str] = []
                 for href_val, inner_html in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', b_html, re.IGNORECASE | re.DOTALL):
                     inner_txt = re.sub(r"<[^>]+>", "", inner_html).strip()
-                    if re.fullmatch(rf"(?:№\s*|упр\.?\s*|задание\s*|номер\s*)?{re.escape(task_num)}", inner_txt, re.IGNORECASE):
+                    if re.search(rf"(?:^|[^0-9а-яёa-z])(?:№\s*|упр\.?\s*|упражнение\s*|задание\s*|номер\s*|§\s*|параграф\s*|вопрос\s*)?{re.escape(task_num)}(?:$|[^0-9а-яёa-z])", inner_txt, re.IGNORECASE):
                         t_matches.append(href_val)
 
                 if not t_matches and task_digits:
@@ -3813,6 +3823,16 @@ async def handle_business_message(message: Message, bot: Bot):
                 if ai_reply:
                     p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
                     await send_business_reply(message, f"{p_icon} {ai_reply}")
+            else:
+                if now_ts - expired_notified_owners.get(owner_id, 0) > 600:
+                    expired_notified_owners[owner_id] = now_ts
+                    try:
+                        await bot.send_message(
+                            chat_id=owner_id,
+                            text="⚠️ Запросы ИИ закончились — автоответчик не смог ответить в одном из чатов. Пополнить можно через /tariffs.",
+                        )
+                    except Exception:
+                        pass
 
 
 @router.callback_query(F.data.startswith("gdz_"))
