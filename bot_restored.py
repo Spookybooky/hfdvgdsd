@@ -228,6 +228,12 @@ COMMAND_CATEGORIES = {
                 "desc": "Отвечает на любой вопрос прямо в чате без лишней воды.",
                 "example": ".ai сколько цифр в числе пи?"
             },
+            "gdz": {
+                "btn": "📚 Поиск ГДЗ",
+                "syntax": ".gdz [предмет], [класс], [номер задания]",
+                "desc": "Ищет готовое домашнее задание через gdzapi или gdz-raketa.ru.",
+                "example": ".gdz алгебра, 8, 125"
+            },
             "autoreply": {
                 "btn": "💬 Автоответчик",
                 "syntax": ".autoreply on / off",
@@ -1201,6 +1207,186 @@ async def ask_ai_reply(owner_id: int, chat_id: int, sender_tag: str, user_text: 
 
     if hist and hist[-1] is user_entry:
         hist.pop()
+    return None
+
+
+try:
+    import gdzapi as _gdzapi_mod
+except ImportError:
+    _gdzapi_mod = None
+
+
+def _parse_gdz_query(raw: str) -> tuple[str, str, str] | None:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) < 3:
+        parts = [p.strip() for p in raw.split() if p.strip()]
+        if len(parts) >= 3:
+            subject = " ".join(parts[:-2])
+            grade = parts[-2]
+            task_num = parts[-1]
+        else:
+            return None
+    else:
+        subject = parts[0]
+        grade = parts[1]
+        task_num = ", ".join(parts[2:])
+    grade_clean = re.sub(r"[^0-9]", "", grade) or grade
+    return subject.strip(), grade_clean.strip(), task_num.strip()
+
+
+def _search_gdzapi_sync(subject: str, grade: str, task_num: str) -> str | None:
+    if _gdzapi_mod is None:
+        return None
+    try:
+        for cls_name in ("GDZ", "GdzApi", "Client", "API"):
+            cls = getattr(_gdzapi_mod, cls_name, None)
+            if cls is not None:
+                client = cls()
+                for m_name in ("search", "get_answer", "find", "solve", "get_gdz"):
+                    fn = getattr(client, m_name, None)
+                    if callable(fn):
+                        try:
+                            res = fn(subject=subject, grade=grade, task=task_num)
+                        except TypeError:
+                            try:
+                                res = fn(subject, grade, task_num)
+                            except TypeError:
+                                res = fn(f"{subject} {grade} класс {task_num}")
+                        if res:
+                            if isinstance(res, str) and res.strip():
+                                return res.strip()
+                            if isinstance(res, dict):
+                                val = res.get("answer") or res.get("solution") or res.get("text") or res.get("url")
+                                if val and str(val).strip():
+                                    return str(val).strip()
+                            if isinstance(res, (list, tuple)) and len(res) > 0:
+                                first = res[0]
+                                if isinstance(first, str) and first.strip():
+                                    return first.strip()
+                                if isinstance(first, dict):
+                                    val = first.get("answer") or first.get("solution") or first.get("text") or first.get("url")
+                                    if val and str(val).strip():
+                                        return str(val).strip()
+        for fn_name in ("search", "get_answer", "find", "solve", "get_gdz"):
+            fn = getattr(_gdzapi_mod, fn_name, None)
+            if callable(fn):
+                try:
+                    res = fn(subject, grade, task_num)
+                except TypeError:
+                    res = fn(f"{subject} {grade} класс {task_num}")
+                if res and str(res).strip():
+                    return str(res).strip()
+    except Exception as e:
+        logging.warning(f"Ошибка gdzapi: {e}")
+    return None
+
+
+async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | None:
+    api_ans = await asyncio.to_thread(_search_gdzapi_sync, subject, grade, task_num)
+    if api_ans:
+        if api_ans.startswith("http"):
+            return {"text": "", "url": api_ans, "image": ""}
+        return {"text": api_ans, "url": "", "image": ""}
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    search_q = f"{subject} {grade} класс {task_num}"
+    timeout = aiohttp.ClientTimeout(total=20, connect=8)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            search_urls = [
+                ("https://gdz-raketa.ru/", {"s": search_q}),
+                ("https://gdz-raketa.ru/index.php", {"do": "search", "subaction": "search", "story": search_q}),
+            ]
+            found_links: list[str] = []
+            for base_u, params in search_urls:
+                try:
+                    async with session.get(base_u, params=params) as resp:
+                        if resp.status != 200:
+                            continue
+                        page_html = await resp.text(errors="ignore")
+                        links = re.findall(
+                            r'href=["\'](https?://gdz-raketa\.ru/[^"\'#\s]+|/[^"\'#\s]+)["\']',
+                            page_html,
+                            re.IGNORECASE,
+                        )
+                        subj_low = subject.lower()[:4]
+                        for lnk in links:
+                            full_lnk = lnk if lnk.startswith("http") else f"https://gdz-raketa.ru{lnk}"
+                            low_lnk = full_lnk.lower()
+                            if any(skip in low_lnk for skip in ("/wp-", "/tag/", "/author/", ".css", ".js", ".png", ".jpg")):
+                                continue
+                            if grade in low_lnk or subj_low in low_lnk:
+                                if full_lnk not in found_links:
+                                    found_links.append(full_lnk)
+                        if found_links:
+                            break
+                except Exception:
+                    continue
+
+            for book_url in found_links[:4]:
+                try:
+                    async with session.get(book_url) as b_resp:
+                        if b_resp.status != 200:
+                            continue
+                        b_html = await b_resp.text(errors="ignore")
+
+                        task_pattern = re.compile(
+                            rf'href=["\']([^"\']*?(?:nomer|zadanie|uprazhnenie|task|num)?[-_/]?{re.escape(task_num)}[^"\']*)["\']',
+                            re.IGNORECASE,
+                        )
+                        t_matches = task_pattern.findall(b_html)
+                        target_urls = []
+                        for tm in t_matches:
+                            t_full = tm if tm.startswith("http") else f"https://gdz-raketa.ru{tm}"
+                            if t_full not in target_urls:
+                                target_urls.append(t_full)
+                        if not target_urls:
+                            target_urls = [book_url]
+
+                        for t_url in target_urls[:2]:
+                            t_html = b_html if t_url == book_url else ""
+                            if not t_html:
+                                async with session.get(t_url) as t_resp:
+                                    if t_resp.status != 200:
+                                        continue
+                                    t_html = await t_resp.text(errors="ignore")
+
+                            img_match = re.search(
+                                r'<img[^>]+src=["\']([^"\']+(?:gdz|resh|otvet|upload|media|wp-content)[^"\']+\.(?:jpg|jpeg|png|webp))["\']',
+                                t_html,
+                                re.IGNORECASE,
+                            )
+                            img_url = ""
+                            if img_match:
+                                raw_img = img_match.group(1)
+                                img_url = raw_img if raw_img.startswith("http") else f"https://gdz-raketa.ru{raw_img}"
+
+                            ans_blocks = re.findall(
+                                r'<(?:div|p)[^>]*class=["\'][^"\']*(?:answer|solution|otvet|gdz-text|entry-content)[^"\']*["\'][^>]*>(.*?)</(?:div|p)>',
+                                t_html,
+                                re.IGNORECASE | re.DOTALL,
+                            )
+                            clean_txt = ""
+                            for blk in ans_blocks:
+                                stripped = re.sub(r"<[^>]+>", " ", blk)
+                                stripped = html_lib.unescape(re.sub(r"\s+", " ", stripped)).strip()
+                                if len(stripped) >= 5 and (task_num in stripped or len(stripped) > 15):
+                                    clean_txt = stripped[:1500]
+                                    break
+
+                            if clean_txt or img_url:
+                                return {"text": clean_txt, "url": t_url, "image": img_url}
+                except Exception:
+                    continue
+    except Exception as e:
+        logging.warning(f"Ошибка парсинга gdz-raketa.ru: {e}")
+
     return None
 
 
@@ -2542,6 +2728,50 @@ async def handle_business_message(message: Message, bot: Bot):
                     "⏳ Произошла ошибка, повторите позже.",
                     parse_mode="HTML"
                 )
+            return
+
+        elif text_lower.startswith(".gdz"):
+            raw_gdz = text[4:].strip()
+            parsed_gdz = _parse_gdz_query(raw_gdz) if raw_gdz else None
+            if not parsed_gdz:
+                await send_business_reply(
+                    message,
+                    "❌ Формат: <code>.gdz предмет, класс, номер задания</code>\n"
+                    "Пример: <code>.gdz алгебра, 8, 125</code>",
+                    parse_mode="HTML"
+                )
+                return
+
+            subj, grade, task_num = parsed_gdz
+            wait_gdz = await send_business_reply(
+                message,
+                f"📚 <i>Ищу ГДЗ: {escape_html(subj)}, {escape_html(grade)} класс, №{escape_html(task_num)}...</i>",
+                parse_mode="HTML"
+            )
+            solution = await fetch_gdz_solution(subj, grade, task_num)
+            if not solution:
+                await safe_edit_text(wait_gdz, "Не найдено")
+                return
+
+            ans_text = solution.get("text") or ""
+            ans_url = solution.get("url") or ""
+            ans_img = solution.get("image") or ""
+
+            lines = [
+                f"📚 <b>ГДЗ — {escape_html(subj.capitalize())}, {escape_html(grade)} класс, №{escape_html(task_num)}</b>"
+            ]
+            if ans_text:
+                lines.append(f"\n{escape_html(ans_text)}")
+            if ans_url:
+                lines.append(f"\n🔗 Источник: {escape_html(ans_url)}")
+
+            await safe_edit_text(wait_gdz, "\n".join(lines), parse_mode="HTML")
+            if ans_img:
+                try:
+                    ph_msg = await message.answer_photo(ans_img)
+                    mark_bot_touched(ph_msg.business_connection_id, ph_msg.message_id)
+                except Exception as e:
+                    logging.warning(f"Не удалось отправить фото ГДЗ: {e}")
             return
 
         elif text_lower.startswith(".autoreply"):
