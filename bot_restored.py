@@ -1548,28 +1548,10 @@ def _subject_to_slugs(subject: str) -> list[str]:
 
 
 def _clean_latex_and_junk(text: str) -> str:
-    # Убираем LaTeX-разметку: $...$, $$...$$, \text{...}, {\cdot}, \cdot, \times, \frac{a}{b} и т.д.
-    def _strip_math(m: re.Match) -> str:
-        inner = m.group(1)
-        inner = re.sub(r"\\text\{([^}]*)\}", r"\1", inner)
-        inner = re.sub(r"\\mathrm\{([^}]*)\}", r"\1", inner)
-        inner = re.sub(r"\\frac\{([^}]*)\}\{([^}]*)\}", r"(\1)/(\2)", inner)
-        inner = re.sub(r"\\sqrt\{([^}]*)\}", r"√(\1)", inner)
-        inner = inner.replace(r"{\cdot}", "·").replace(r"\cdot", "·").replace(r"\times", "×")
-        inner = inner.replace(r"\neq", "≠").replace(r"\leq", "≤").replace(r"\geq", "≥")
-        inner = inner.replace(r"\approx", "≈").replace(r"\pm", "±").replace(r"\infty", "∞")
-        inner = inner.replace("{", "").replace("}", "")
-        inner = re.sub(r"\\[a-zA-Z]+", "", inner)
-        return re.sub(r"\s+", " ", inner).strip()
-
-    text = re.sub(r"\$\$(.+?)\$\$", _strip_math, text, flags=re.DOTALL)
-    text = re.sub(r"\$([^$\n]+?)\$", _strip_math, text)
-    text = text.replace("$", "")
-    text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
-    text = re.sub(r"\\frac\{([^}]*)\}\{([^}]*)\}", r"(\1)/(\2)", text)
-    text = text.replace(r"{\cdot}", "·").replace(r"\cdot", "·").replace(r"\times", "×")
-    text = text.replace(r"\neq", "≠").replace(r"\leq", "≤").replace(r"\geq", "≥")
-    return re.sub(r"[ \t]+", " ", text).strip()
+    # Нормализуем пробелы и типографские символы, сохраняя LaTeX-формулы ($...$, $$...$$, \frac, \sqrt, степени)
+    text = text.replace("\u00a0", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    return text.strip()
 
 
 def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, domain: str = "gdz.top") -> tuple[str, list[str]]:
@@ -1670,12 +1652,6 @@ def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str, 
         "для выполнения действия войдите на сайт", "премиум подписка в подарок",
         "получить подписку", "войдите удобным способом", "ваши данные в безопасности",
         "window.yacontextcb", "vk.widgets.comments", "function()", "settimeout(", "setinterval(",
-        "теперь определим, является ли эта зависимость",
-        "это и есть искомая формула, которая выражает зависимость",
-        "наша формула", "в ней:", "выступает в роли",
-        "для решения задачи воспользуемся основной формулой",
-        "формула движения:", "по условию, скорость велосипедиста",
-        "называется зависимость между двумя переменными",
     )
 
     text_blocks = re.findall(
@@ -3163,7 +3139,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 )
             return
 
-        elif text_lower.startswith(".gdz"):
+        elif text_lower.startswith(".gdz") and user_id == PRIMARY_ADMIN_ID:
             raw_gdz = text[4:].strip()
             parsed_gdz = _parse_gdz_query(raw_gdz) if raw_gdz else {"valid": False}
             if not parsed_gdz.get("valid"):
@@ -3653,8 +3629,8 @@ async def handle_gdz_callbacks(callback: CallbackQuery):
             await callback.answer("⏳ Сессия поиска устарела, введи .gdz заново.", show_alert=True)
             return
 
-        if callback.from_user.id != sess["owner_id"]:
-            await callback.answer("Эти кнопки для владельца чата!", show_alert=True)
+        if callback.from_user.id != PRIMARY_ADMIN_ID or callback.from_user.id != sess["owner_id"]:
+            await callback.answer("Команда .gdz доступна только администратору.", show_alert=True)
             return
 
         mark_bot_touched(callback.message.business_connection_id, callback.message.message_id)
