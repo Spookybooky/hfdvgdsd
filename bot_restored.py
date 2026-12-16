@@ -1256,7 +1256,7 @@ def _search_gdzapi_sync(subject: str, grade: str, task_num: str) -> str | None:
                             if isinstance(res, str) and res.strip():
                                 return res.strip()
                             if isinstance(res, dict):
-                                val = res.get("answer") or res.get("solution") or res.get("text") or res.get("url")
+                                val = res.get("answer") or res.get("solution") or res.get("text")
                                 if val and str(val).strip():
                                     return str(val).strip()
                             if isinstance(res, (list, tuple)) and len(res) > 0:
@@ -1264,7 +1264,7 @@ def _search_gdzapi_sync(subject: str, grade: str, task_num: str) -> str | None:
                                 if isinstance(first, str) and first.strip():
                                     return first.strip()
                                 if isinstance(first, dict):
-                                    val = first.get("answer") or first.get("solution") or first.get("text") or first.get("url")
+                                    val = first.get("answer") or first.get("solution") or first.get("text")
                                     if val and str(val).strip():
                                         return str(val).strip()
         for fn_name in ("search", "get_answer", "find", "solve", "get_gdz"):
@@ -1317,12 +1317,104 @@ def _subject_to_slugs(subject: str) -> list[str]:
     return [slug] if slug else []
 
 
+def _extract_task_solution_from_html(t_html: str, base_url: str, task_num: str) -> tuple[str, list[str]]:
+    # Вырезаем сайдбары/похожие книги/футер/навигацию, чтобы не схватить обложку учебника или чужой блок
+    cleaned_html = re.sub(
+        r"<(?:aside|header|footer|nav)[^>]*>.*?</(?:aside|header|footer|nav)>",
+        " ",
+        t_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned_html = re.sub(
+        r'<div[^>]*class=["\'][^"\']*(?:sidebar|related|popular|other-books|books-list|comments|breadcrumb|nav-links|pagination)[^"\']*["\'][^>]*>.*?</div>',
+        " ",
+        cleaned_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    # Ищем основной контейнер контента статьи/задания
+    main_match = re.search(
+        r'<(?:article|div|main)[^>]*(?:class|id)=["\'][^"\']*(?:entry-content|post-content|task-content|solution-content|gdz-content|content-area|single-content|article-body)[^"\']*["\'][^>]*>(.*?)</(?:article|div|main)>',
+        cleaned_html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    scope_html = main_match.group(1) if main_match else cleaned_html
+
+    # Извлекаем картинки именно из области решения
+    img_tags = re.findall(r"<img\b[^>]*>", scope_html, re.IGNORECASE)
+    images: list[str] = []
+    bad_tokens = (
+        "logo", "icon", "avatar", "banner", "favicon", "emoji",
+        "cover", "oblozh", "uchebnik", "book", "thumb", "sprite", " реклама", "ads"
+    )
+    for tag in img_tags:
+        src_m = re.search(r'(?:data-src|data-lazy-src|data-original|src)=["\']([^"\']+\.(?:jpg|jpeg|png|webp))["\']', tag, re.IGNORECASE)
+        if not src_m:
+            continue
+        raw_img = html_lib.unescape(src_m.group(1).strip())
+        if raw_img.startswith("//"):
+            full_img = "https:" + raw_img
+        elif raw_img.startswith("/"):
+            full_img = "https://gdz-raketa.ru" + raw_img
+        elif raw_img.startswith("http"):
+            full_img = raw_img
+        else:
+            full_img = f"{base_url.rstrip('/')}/{raw_img.lstrip('/')}"
+
+        low_tag = tag.lower()
+        low_url = full_img.lower()
+        if any(b in low_url for b in bad_tokens) or any(b in low_tag for b in ("cover", "oblozh", "uchebnik", "logo", "avatar")):
+            continue
+        if full_img not in images:
+            images.append(full_img)
+
+    # Извлекаем текстовое решение (без общих шапок/футеров)
+    text_blocks = re.findall(
+        r'<(?:div|p|section|table)[^>]*>(.*?)</(?:div|p|section|table)>',
+        scope_html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    junk_phrases = (
+        "готовые домашние задания",
+        "гдз-ракета",
+        "gdz-raketa",
+        "выберите номер",
+        "поделиться",
+        "навигация по записям",
+        "оставить комментарий",
+        "вопрос — ответ",
+        "авторы:",
+        "издательство:",
+    )
+    extracted_lines: list[str] = []
+    seen_lines: set[str] = set()
+    for blk in text_blocks:
+        # Пропускаем блоки, в которых много ссылок (обычно списки номеров или меню)
+        link_cnt = len(re.findall(r"<a\b", blk, re.IGNORECASE))
+        plain = re.sub(r"<[^>]+>", " ", blk)
+        plain = html_lib.unescape(re.sub(r"\s+", " ", plain)).strip()
+        if len(plain) < 4 or len(plain) > 1800:
+            continue
+        if link_cnt >= 4 and len(plain) < 250:
+            continue
+        low_p = plain.lower()
+        if any(jp in low_p for jp in junk_phrases):
+            continue
+        if plain not in seen_lines:
+            seen_lines.add(plain)
+            extracted_lines.append(plain)
+
+    solution_text = "\n".join(extracted_lines).strip()
+    if len(solution_text) > 3200:
+        solution_text = solution_text[:3200].rsplit("\n", 1)[0].strip()
+
+    return solution_text, images[:4]
+
+
 async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | None:
     api_ans = await asyncio.to_thread(_search_gdzapi_sync, subject, grade, task_num)
-    if api_ans:
-        if api_ans.startswith("http"):
-            return {"text": "", "url": api_ans, "image": ""}
-        return {"text": api_ans, "url": "", "image": ""}
+    if api_ans and not api_ans.startswith("http"):
+        return {"text": api_ans, "images": []}
 
     headers = {
         "User-Agent": (
@@ -1340,7 +1432,6 @@ async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | 
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             candidate_books: list[str] = []
 
-            # 1. Прямые разделы предмета/класса на gdz-raketa.ru
             for sl in slugs:
                 for section_url in (
                     f"https://gdz-raketa.ru/{sl}/{grade}-klass/",
@@ -1368,7 +1459,6 @@ async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | 
                     except Exception:
                         continue
 
-            # 2. Поиск по сайту, если прямой раздел не дал книг
             if not candidate_books:
                 search_q = f"{subject} {grade} класс"
                 for base_u, params in (
@@ -1398,17 +1488,15 @@ async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | 
                     except Exception:
                         continue
 
-            # 3. Проверяем найденные учебники и ищем конкретный номер задания
-            for book_url in candidate_books[:6]:
+            for book_url in candidate_books[:8]:
                 try:
                     async with session.get(book_url) as b_resp:
                         if b_resp.status != 200:
                             continue
                         b_html = await b_resp.text(errors="ignore")
 
-                        # Ищем ссылку вида .../125/ или ...-125/ или текста ссылки >125<
                         task_href_re = re.compile(
-                            rf'<a[^>]+href=["\']([^"\']+)["\'][^>]*>\s*(?:№\s*|упр\.?\s*|задание\s*)?{re.escape(task_num)}\s*</a>',
+                            rf'<a[^>]+href=["\']([^"\']+)["\'][^>]*>\s*(?:№\s*|упр\.?\s*|задание\s*|номер\s*)?{re.escape(task_num)}\s*</a>',
                             re.IGNORECASE,
                         )
                         t_matches = task_href_re.findall(b_html)
@@ -1431,38 +1519,9 @@ async def fetch_gdz_solution(subject: str, grade: str, task_num: str) -> dict | 
                                     if t_resp.status != 200:
                                         continue
                                     t_html = await t_resp.text(errors="ignore")
-
-                                # Ищем все релевантные картинки решения (не логотип/иконки)
-                                all_imgs = re.findall(
-                                    r'<img[^>]+(?:src|data-src)=["\']([^"\']+\.(?:jpg|jpeg|png|webp))["\']',
-                                    t_html,
-                                    re.IGNORECASE,
-                                )
-                                img_url = ""
-                                for raw_img in all_imgs:
-                                    low_i = raw_img.lower()
-                                    if any(bad in low_i for bad in ("logo", "icon", "avatar", "banner", "favicon", "emoji")):
-                                        continue
-                                    if any(good in low_i for good in ("gdz", "resh", "otvet", "upload", "media", "wp-content", "task", "nomer", grade)):
-                                        img_url = raw_img if raw_img.startswith("http") else f"https://gdz-raketa.ru{raw_img}"
-                                        break
-
-                                # Ищем текстовый ответ
-                                ans_blocks = re.findall(
-                                    r'<(?:div|p|article)[^>]*class=["\'][^"\']*(?:answer|solution|otvet|gdz|entry-content|post-content)[^"\']*["\'][^>]*>(.*?)</(?:div|p|article)>',
-                                    t_html,
-                                    re.IGNORECASE | re.DOTALL,
-                                )
-                                clean_txt = ""
-                                for blk in ans_blocks:
-                                    stripped = re.sub(r"<[^>]+>", " ", blk)
-                                    stripped = html_lib.unescape(re.sub(r"\s+", " ", stripped)).strip()
-                                    if len(stripped) >= 12:
-                                        clean_txt = stripped[:1500]
-                                        break
-
-                                if img_url or clean_txt:
-                                    return {"text": clean_txt, "url": t_url, "image": img_url}
+                                    sol_text, sol_imgs = _extract_task_solution_from_html(t_html, t_url, task_num)
+                                    if sol_text or sol_imgs:
+                                        return {"text": sol_text, "images": sol_imgs}
                             except Exception:
                                 continue
                 except Exception:
@@ -2836,25 +2895,24 @@ async def handle_business_message(message: Message, bot: Bot):
                 await safe_edit_text(wait_gdz, "Не найдено")
                 return
 
-            ans_text = solution.get("text") or ""
-            ans_url = solution.get("url") or ""
-            ans_img = solution.get("image") or ""
+            ans_text = (solution.get("text") or "").strip()
+            ans_imgs = solution.get("images") or []
 
-            lines = [
-                f"📚 <b>ГДЗ — {escape_html(subj.capitalize())}, {escape_html(grade)} класс, №{escape_html(task_num)}</b>"
-            ]
+            header = f"📚 <b>ГДЗ — {escape_html(subj.capitalize())}, {escape_html(grade)} класс, №{escape_html(task_num)}</b>"
             if ans_text:
-                lines.append(f"\n{escape_html(ans_text)}")
-            if ans_url:
-                lines.append(f"\n🔗 Источник: {escape_html(ans_url)}")
+                await safe_edit_text(wait_gdz, f"{header}\n\n{escape_html(ans_text)}", parse_mode="HTML")
+            elif ans_imgs:
+                await safe_edit_text(wait_gdz, f"{header}\n🖼 <i>Решение на картинке:</i>", parse_mode="HTML")
+            else:
+                await safe_edit_text(wait_gdz, "Не найдено")
+                return
 
-            await safe_edit_text(wait_gdz, "\n".join(lines), parse_mode="HTML")
-            if ans_img:
+            for img_url in ans_imgs:
                 try:
-                    ph_msg = await message.answer_photo(ans_img)
+                    ph_msg = await message.answer_photo(img_url)
                     mark_bot_touched(ph_msg.business_connection_id, ph_msg.message_id)
                 except Exception as e:
-                    logging.warning(f"Не удалось отправить фото ГДЗ: {e}")
+                    logging.warning(f"Не удалось отправить фото ГДЗ ({img_url}): {e}")
             return
 
         elif text_lower.startswith(".autoreply"):
