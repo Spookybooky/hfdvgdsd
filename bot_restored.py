@@ -1,5 +1,6 @@
 from pathlib import Path
 import hashlib
+import json
 import os
 import re
 import ast
@@ -73,7 +74,13 @@ GROQ_MODELS = [
     ] if m
 ]
 
-DATA_DIR = Path("/app/data") if Path("/app/data").exists() or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") else Path(".")
+_vol_path = (os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "").strip().strip('"').strip("'")
+if _vol_path:
+    DATA_DIR = Path(_vol_path)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
+    DATA_DIR = Path(".")
 try:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 except Exception:
@@ -182,6 +189,12 @@ def init_db():
             UNIQUE(chat_id, name)
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS runtime_state (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        )
+    """)
     conn.commit()
     return conn
 
@@ -216,6 +229,24 @@ async def db_fetchone(query: str, params: tuple = ()):
             cur.execute(query, params)
             return cur.fetchone()
         return await asyncio.to_thread(_run)
+
+
+async def save_runtime_kv(key: str, obj):
+    await db_execute(
+        "INSERT INTO runtime_state (key, value_json) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        (key, json.dumps(obj, ensure_ascii=False))
+    )
+
+
+async def load_runtime_kv(key: str, default):
+    row = await db_fetchone("SELECT value_json FROM runtime_state WHERE key = ?", (key,))
+    if not row or not row[0]:
+        return default
+    try:
+        return json.loads(row[0])
+    except Exception:
+        return default
 
 
 COMMAND_CATEGORIES = {
@@ -477,6 +508,26 @@ cached_fast_model: str | None = None
 
 bot_touched_messages: dict[tuple[str, int], float] = {}
 bot_deleted_messages: dict[tuple[str, int], float] = {}
+
+
+async def restore_persisted_state():
+    global muted_chats, business_owners, troll_mode, gdz_sessions
+    raw_muted = await load_runtime_kv("muted_chats", {})
+    if isinstance(raw_muted, dict):
+        muted_chats.update({int(k): bool(v) for k, v in raw_muted.items()})
+    raw_owners = await load_runtime_kv("business_owners", {})
+    if isinstance(raw_owners, dict):
+        business_owners.update({str(k): int(v) for k, v in raw_owners.items()})
+    raw_troll = await load_runtime_kv("troll_mode", {})
+    now = time.time()
+    if isinstance(raw_troll, dict):
+        troll_mode.update({
+            int(k): v for k, v in raw_troll.items()
+            if isinstance(v, dict) and float(v.get("expires", 0)) > now
+        })
+    raw_gdz = await load_runtime_kv("gdz_sessions", {})
+    if isinstance(raw_gdz, dict):
+        gdz_sessions.update(raw_gdz)
 
 
 def _cleanup_bot_tracked(now_ts: float | None = None):
@@ -843,6 +894,7 @@ async def get_owner_id(bot_instance: Bot, conn_id: str) -> int | None:
     try:
         conn = await bot_instance.get_business_connection(conn_id)
         business_owners[conn_id] = conn.user.id
+        await save_runtime_kv("business_owners", business_owners)
         return conn.user.id
     except Exception as e:
         logging.error(f"Ошибка получения business_connection {conn_id}: {e}")
@@ -1384,8 +1436,97 @@ def _extract_book_meta(url: str, label: str) -> tuple[str, str]:
     return btn_label[:34], author_key
 
 
+_POPULAR_BOOK_SLUGS = {
+    "russkij-yazyk": [
+        ("ladyzhenskaya-fgos", "Ладыженская, Баранов (2023–2026)"),
+        ("ladyzhenskaya", "Ладыженская, Баранов"),
+        ("baranov-fgos", "Баранов, Ладыженская"),
+        ("razumovskaya-fgos", "Разумовская"),
+        ("razumovskaya", "Разумовская"),
+        ("rybchenkova-fgos", "Рыбченкова"),
+        ("bystrova", "Быстрова"),
+        ("kanakina", "Канакина, Горецкий"),
+        ("klimanova", "Климанова"),
+    ],
+    "algebra": [
+        ("makarychev-fgos", "Макарычев, Миндюк (2023–2026)"),
+        ("makarychev", "Макарычев, Миндюк"),
+        ("merzlyak-fgos", "Мерзляк, Полонский"),
+        ("merzlyak", "Мерзляк"),
+        ("mordkovich", "Мордкович"),
+        ("kolyagin", "Колягин"),
+        ("dorofeev", "Дорофеев"),
+    ],
+    "matematika": [
+        ("vilenkin-fgos", "Виленкин (2023–2026)"),
+        ("vilenkin", "Виленкин"),
+        ("merzlyak-fgos", "Мерзляк"),
+        ("dorofeev", "Дорофеев"),
+        ("nikolskij", "Никольский"),
+        ("moro", "Моро"),
+        ("peterson", "Петерсон"),
+    ],
+    "geometriya": [
+        ("atanasyan-fgos", "Атанасян (2023–2026)"),
+        ("atanasyan", "Атанасян"),
+        ("merzlyak", "Мерзляк"),
+        ("pogorelov", "Погорелов"),
+    ],
+    "fizika": [
+        ("peryshkin-fgos", "Пёрышкин (2023–2026)"),
+        ("peryshkin", "Пёрышкин"),
+        ("lukashik", "Лукашик"),
+        ("gendenshtejn", "Генденштейн"),
+        ("myakishev", "Мякишев"),
+    ],
+    "himiya": [
+        ("gabrielyan-fgos", "Габриелян"),
+        ("gabrielyan", "Габриелян"),
+        ("rudzitis-fgos", "Рудзитис, Фельдман"),
+        ("rudzitis", "Рудзитис"),
+    ],
+    "biologiya": [
+        ("pasechnik-fgos", "Пасечник (2023–2026)"),
+        ("pasechnik", "Пасечник"),
+        ("ponomareva", "Пономарёва"),
+    ],
+    "anglijskij-yazyk": [
+        ("vaulina-spotlight", "Spotlight (Ваулина)"),
+        ("spotlight", "Spotlight"),
+        ("biboletova", "Биболетова"),
+        ("kuzovlev", "Кузовлев"),
+        ("afanaseva", "Афанасьева"),
+        ("komarova", "Комарова"),
+    ],
+    "istoriya": [
+        ("arsentev", "Арсентьев"),
+        ("medinskij", "Мединский, Торкунов"),
+        ("torkunov", "Торкунов"),
+    ],
+    "obshchestvoznanie": [
+        ("bogolyubov-fgos", "Боголюбов"),
+        ("bogolyubov", "Боголюбов"),
+    ],
+    "geografiya": [
+        ("alekseev", "Алексеев (Полярная звезда)"),
+        ("klimanova", "Климанова"),
+        ("dronov", "Дронов"),
+    ],
+    "informatika": [
+        ("bosova-fgos", "Босова"),
+        ("bosova", "Босова"),
+        ("semakin", "Семакин"),
+        ("polyakov", "Поляков"),
+    ],
+    "literatura": [
+        ("korovina-fgos", "Коровина"),
+        ("korovina", "Коровина"),
+    ],
+}
+
+
 async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
-    """Собирает список подходящих учебников/решебников, включая актуальные издания 2023–2026."""
+    """Собирает список подходящих учебников/решебников по любому предмету и классу."""
     slugs = _subject_to_slugs(subject)
     headers = {
         "User-Agent": (
@@ -1399,30 +1540,42 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
     found: dict[str, dict] = {}
     other_grades = [str(g) for g in range(1, 12) if str(g) != grade]
 
-    # Прямые канонические ссылки на актуальные издания (в т.ч. Макарычев, Миндюк 2023–2026)
-    for sl in slugs:
-        for base_u in (
-            f"https://gdz.top/{grade}-klass/{sl}/",
-            f"https://gdz.top/{sl}/{grade}-klass/",
-        ):
-            if sl in ("algebra", "matematika") and grade in ("7", "8", "9"):
-                u_mak = f"https://gdz.top/{grade}-klass/{sl}/makarychev-fgos/"
-                found[u_mak] = {
-                    "url": u_mak,
-                    "domain": "gdz.top",
-                    "label": "Макарычев, Миндюк (2023–2026)",
-                }
-
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            # 1. Проверяем известные учебники по предмету (работает для русского, физики, химии, алгебры и т.д.)
+            for sl in slugs:
+                presets = _POPULAR_BOOK_SLUGS.get(sl, [])
+                for book_slug, book_title in presets:
+                    for cand_u in (
+                        f"https://gdz.top/{grade}-klass/{sl}/{book_slug}/",
+                        f"https://gdz.top/{sl}/{grade}-klass/{book_slug}/",
+                    ):
+                        try:
+                            async with session.head(cand_u, allow_redirects=True) as h_resp:
+                                if h_resp.status == 200:
+                                    final_u = str(h_resp.url)
+                                    if final_u not in found:
+                                        found[final_u] = {
+                                            "url": final_u,
+                                            "domain": "gdz.top",
+                                            "label": book_title,
+                                        }
+                                    break
+                        except Exception:
+                            continue
+
+            # 2. Парсим страницы разделов gdz.top и reshak.ru
             for domain in ("gdz.top", "reshak.ru"):
                 for sl in slugs:
-                    for section_url in (
+                    section_urls = [
                         f"https://{domain}/{grade}-klass/{sl}/",
                         f"https://{domain}/{sl}/{grade}-klass/",
                         f"https://{domain}/gdz/{grade}-klass/{sl}/",
                         f"https://{domain}/{sl}-{grade}-klass/",
-                    ):
+                    ]
+                    if not sl.endswith("-yazyk") and sl in ("rus", "russkij-yazyk", "russkiy-yazyk"):
+                        section_urls.append(f"https://{domain}/{grade}-klass/russkij-yazyk/")
+                    for section_url in section_urls:
                         try:
                             async with session.get(section_url) as resp:
                                 if resp.status != 200:
@@ -1466,14 +1619,13 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
                                         }
                         except Exception:
                             continue
-                if len(found) >= 6:
+                if len(found) >= 8:
                     break
     except Exception as e:
         logging.warning(f"Ошибка поиска списка учебников ГДЗ: {e}")
 
-    # Ставим Макарычева/Миндюк (2023–2026) первым в списке
     ordered_items = list(found.values())
-    ordered_items.sort(key=lambda x: (0 if "макарычев" in x["label"].lower() else 1))
+    ordered_items.sort(key=lambda x: (0 if "2023–2026" in x["label"] else 1))
 
     unique_books: list[dict] = []
     seen_labels: set[str] = set()
@@ -1849,12 +2001,15 @@ async def _fetch_task_from_book_url(
             ])
         direct_candidates.extend([
             f"{base_b}/{task_digits}/",
-            f"{base_b}/nomer-{task_digits}/",
-            f"{base_b}/zadanie-{task_digits}/",
             f"{base_b}/uprazhnenie-{task_digits}/",
             f"{base_b}/upr-{task_digits}/",
+            f"{base_b}/nomer-{task_digits}/",
+            f"{base_b}/zadanie-{task_digits}/",
+            f"{base_b}/zadacha-{task_digits}/",
             f"{base_b}/paragraf-{task_digits}/",
             f"{base_b}/vopros-{task_digits}/",
+            f"{base_b}/test-{task_digits}/",
+            f"{base_b}/str-{task_digits}/",
         ])
 
     for d_url in direct_candidates:
@@ -1963,12 +2118,16 @@ async def fetch_gdz_solution(
                 return sc
 
             pool.sort(key=_rank, reverse=True)
-            for b in pool[:6]:
+            for b in pool[:8]:
                 res = await _fetch_task_from_book_url(session, b["url"], b["domain"], task_num, part=part)
                 if res:
                     return res
     except Exception as e:
         logging.warning(f"Ошибка парсинга ГДЗ: {e}")
+
+    api_ans = await asyncio.to_thread(_search_gdzapi_sync, subject, grade, task_num)
+    if api_ans:
+        return {"text": api_ans, "images": [], "source_url": "", "domain": "gdzapi"}
 
     return None
 
@@ -3159,12 +3318,14 @@ async def on_business_connection(connection: BusinessConnection):
     owner_id = connection.user.id
     if not getattr(connection, "is_enabled", True):
         business_owners.pop(connection.id, None)
+        await save_runtime_kv("business_owners", business_owners)
         await update_user_setting(owner_id, "is_connected", 0)
         await update_user_setting(owner_id, "last_conn_id", "")
         logging.info(f"🔌 Бот отключён от аккаунта: {connection.user.full_name} (ID: {owner_id})")
         return
 
     business_owners[connection.id] = owner_id
+    await save_runtime_kv("business_owners", business_owners)
     last_owner_seen[owner_id] = time.time()
     cfg = await get_user_settings(owner_id)
 
@@ -3366,6 +3527,7 @@ async def handle_business_message(message: Message, bot: Bot):
             if len(gdz_sessions) > 100:
                 oldest_key = next(iter(gdz_sessions))
                 gdz_sessions.pop(oldest_key, None)
+            await save_runtime_kv("gdz_sessions", gdz_sessions)
 
             kb = _build_gdz_picker_keyboard(sess_id, part="1", year="2023-2026", books=books)
             hint_books = (
@@ -3690,11 +3852,13 @@ async def handle_business_message(message: Message, bot: Bot):
 
         elif text_lower == ".mute":
             muted_chats[chat_id] = True
+            await save_runtime_kv("muted_chats", {str(k): v for k, v in muted_chats.items()})
             await send_business_reply(message, "🔇 Мут включён.")
             return
 
         elif text_lower == ".unmute":
             muted_chats[chat_id] = False
+            await save_runtime_kv("muted_chats", {str(k): v for k, v in muted_chats.items()})
             await send_business_reply(message, "🔊 Мут выключен.")
             return
 
@@ -3702,6 +3866,7 @@ async def handle_business_message(message: Message, bot: Bot):
             tokens = text_lower.split()[1:]
             if tokens and tokens[0] in ("off", "stop", "выкл"):
                 troll_mode.pop(chat_id, None)
+                await save_runtime_kv("troll_mode", {str(k): v for k, v in troll_mode.items()})
                 await send_business_reply(message, "🛑 Режим тролля выключен.", parse_mode="HTML")
                 return
             style = "boomer" if "boomer" in tokens else "anime"
@@ -3712,6 +3877,7 @@ async def handle_business_message(message: Message, bot: Bot):
                 elif tok.isdigit() and int(tok) >= 5:
                     duration_sec = min(int(tok), 86400)
             troll_mode[chat_id] = {"expires": now_ts + duration_sec, "style": style}
+            await save_runtime_kv("troll_mode", {str(k): v for k, v in troll_mode.items()})
             await send_business_reply(
                 message,
                 f"😈 Режим <b>{escape_html(style)}</b> включён на <b>{duration_sec} сек</b>.",
@@ -3817,22 +3983,11 @@ async def handle_business_message(message: Message, bot: Bot):
 
         can_reply = (idle_sec == 0) or (idle_in_chat >= idle_sec and since_last_ai >= min_gap)
         if can_reply:
-            if await consume_ai_quota(owner_id):
-                last_ai_reply_ts[(owner_id, chat_id)] = now_ts
-                ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
-                if ai_reply:
-                    p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
-                    await send_business_reply(message, f"{p_icon} {ai_reply}")
-            else:
-                if now_ts - expired_notified_owners.get(owner_id, 0) > 600:
-                    expired_notified_owners[owner_id] = now_ts
-                    try:
-                        await bot.send_message(
-                            chat_id=owner_id,
-                            text="⚠️ Запросы ИИ закончились — автоответчик не смог ответить в одном из чатов. Пополнить можно через /tariffs.",
-                        )
-                    except Exception:
-                        pass
+            last_ai_reply_ts[(owner_id, chat_id)] = now_ts
+            ai_reply = await ask_ai_reply(owner_id, chat_id, sender_tag, text)
+            if ai_reply:
+                p_icon = PERSONAS[cfg["ai_persona"]]["title"].split()[0]
+                await send_business_reply(message, f"{p_icon} {ai_reply}")
 
 
 @router.callback_query(F.data.startswith("gdz_"))
@@ -4117,7 +4272,8 @@ async def handle_deleted_business_messages(event: BusinessMessagesDeleted, bot: 
 
 
 async def main():
-    logging.info("Бот запущен...")
+    await restore_persisted_state()
+    logging.info(f"Бот запущен... DATA_DIR={DATA_DIR}, DB_PATH={DB_PATH}")
     asyncio.create_task(autodelete_worker(bot))
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
