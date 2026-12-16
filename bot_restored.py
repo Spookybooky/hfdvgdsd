@@ -1689,7 +1689,7 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
                                     continue
                                 s_html = await resp.text(errors="ignore")
                                 anchors = re.findall(
-                                    rf'<a[^>]+href=["'](https?://(?:www\.)?{re.escape(domain)}/[^"'#\s]+|/[^"'#\s]+)["'][^>]*>(.*?)</a>',
+                                    rf'<a[^>]+href=["\'](https?://(?:www\.)?{re.escape(domain)}/[^"\'#\s]+|/[^"\'#\s]+)["\'][^>]*>(.*?)</a>',
                                     s_html,
                                     re.IGNORECASE | re.DOTALL,
                                 )
