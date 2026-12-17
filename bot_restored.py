@@ -22,7 +22,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
     BusinessConnection, BusinessMessagesDeleted, BufferedInputFile,
-    LabeledPrice, PreCheckoutQuery
+    LabeledPrice, PreCheckoutQuery, ReactionTypeEmoji
 )
 from Minigams import games_router, handle_game_text
 
@@ -510,6 +510,9 @@ cached_fast_model: str | None = None
 
 bot_touched_messages: dict[tuple[str, int], float] = {}
 bot_deleted_messages: dict[tuple[str, int], float] = {}
+poop_mode: dict[int, dict] = {}
+ebalka_tasks: dict[int, asyncio.Task] = {}
+ping_tasks: dict[int, asyncio.Task] = {}
 
 
 async def restore_persisted_state():
@@ -1464,7 +1467,7 @@ def _extract_book_meta(url: str, label: str) -> tuple[str, str]:
 
 
 _SUBJECT_DIR_SLUGS = {
-    "russkij-yazyk": ["russkij-yazyk", "russkiy-yazyk", "russkii-yazyk", "rus"],
+    "russkij-yazyk": ["russkij-jazyk", "russkij-yazyk", "russkiy-yazyk", "russkii-yazyk", "rus"],
     "biologiya": ["biologiya", "biology"],
     "algebra": ["algebra"],
     "matematika": ["matematika", "math"],
@@ -1481,7 +1484,8 @@ _SUBJECT_DIR_SLUGS = {
 
 _POPULAR_BOOK_SLUGS = {
     "russkij-yazyk": [
-        ("ladyzhenskaya-fgos", "Ладыженская, Баранов (2023–2026)"),
+        ("ladygenskaya-fgos", "Баранов, Ладыженская, Тростенцова, Александрова, Дейкина, Антонова, Григорян, Кулибаба (2023–2026)"),
+        ("ladyzhenskaya-fgos", "Баранов, Ладыженская, Тростенцова, Александрова, Дейкина, Антонова, Григорян, Кулибаба (2023–2026)"),
         ("ladyzhenskaya-baranov", "Ладыженская, Баранов"),
         ("ladyzhenskaya", "Ладыженская"),
         ("baranov-fgos", "Баранов, Ладыженская"),
@@ -1665,8 +1669,14 @@ async def discover_gdz_books(subject: str, grade: str) -> list[dict]:
                     if any(v["label"] == book_title for v in found.values()):
                         break
 
-            # 2. Добавляем проверенный источник reshak.ru для 7 класса русского языка (Ладыженская)
+            # 2. Добавляем точный учебник gdz.top и проверенный источник reshak.ru для 7 класса русского языка
             if canonical_key == "russkij-yazyk" and grade == "7":
+                u_top = "https://gdz.top/7-klass/russkij-jazyk/ladygenskaya-fgos/"
+                found[u_top] = {
+                    "url": u_top,
+                    "domain": "gdz.top",
+                    "label": "Баранов, Ладыженская, Тростенцова, Александрова, Дейкина, Антонова, Григорян, Кулибаба (2023–2026)",
+                }
                 u_resh = "https://reshak.ru/otvet/otvet7.php"
                 found[u_resh] = {
                     "url": u_resh,
@@ -3035,21 +3045,70 @@ _EBALKA_LINES = [
 
 
 async def run_ebalka_spam(message: Message, total: int = 100):
+    chat_id = message.chat.id
     pool = list(_EBALKA_LINES)
     random.shuffle(pool)
-    for i in range(total):
-        if i % len(pool) == 0 and i > 0:
-            random.shuffle(pool)
-        phrase = pool[i % len(pool)]
-        if i >= len(pool):
-            tails = [" 🤯", " 🌀", " 🦆", " 🔌", " 🍝", " 🛸", " 🤡", " 💥", " 🐸", " 🧀"]
-            phrase = f"{phrase}{random.choice(tails)}"
-        try:
-            sent = await message.answer(phrase)
-            mark_bot_touched(sent.business_connection_id, sent.message_id)
-            await asyncio.sleep(0.08)
-        except Exception:
-            await asyncio.sleep(1.2)
+    try:
+        for i in range(total):
+            if i % len(pool) == 0 and i > 0:
+                random.shuffle(pool)
+            phrase = pool[i % len(pool)]
+            if i >= len(pool):
+                tails = [" 🤯", " 🌀", " 🦆", " 🔌", " 🍝", " 🛸", " 🤡", " 💥", " 🐸", " 🧀"]
+                phrase = f"{phrase}{random.choice(tails)}"
+            try:
+                sent = await message.answer(phrase)
+                mark_bot_touched(sent.business_connection_id, sent.message_id)
+            except Exception:
+                pass
+            await asyncio.sleep(10.0)
+    except asyncio.CancelledError:
+        return
+    finally:
+        ebalka_tasks.pop(chat_id, None)
+
+
+async def run_ping_ghost_spam(message: Message, conn_id: str, target_tag: str, total: int = 100):
+    chat_id = message.chat.id
+    try:
+        for _ in range(total):
+            try:
+                sent = await message.answer(target_tag)
+                mark_bot_touched(sent.business_connection_id, sent.message_id)
+                await asyncio.sleep(0.15)
+                await safe_delete_business_msg(bot, conn_id, sent.message_id)
+                await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(0.8)
+    except asyncio.CancelledError:
+        return
+    finally:
+        ping_tasks.pop(chat_id, None)
+
+
+async def safe_set_poop_reaction(bot_inst: Bot, chat_id: int, msg_id: int):
+    try:
+        await bot_inst.set_message_reaction(
+            chat_id=chat_id,
+            message_id=msg_id,
+            reaction=[ReactionTypeEmoji(emoji="💩")],
+            is_big=False,
+        )
+    except Exception as e:
+        logging.debug(f"Не удалось поставить 💩 на {msg_id}: {e}")
+
+
+async def poop_idle_watcher(chat_id: int):
+    while chat_id in poop_mode:
+        await asyncio.sleep(2.0)
+        st = poop_mode.get(chat_id)
+        if not st:
+            break
+        if time.time() - st["last_ts"] >= 30.0 or st["left"] <= 0:
+            poop_mode.pop(chat_id, None)
+            break
 
 
 async def run_typing_animation(message: Message, mode: str, target_text: str):
@@ -3711,7 +3770,8 @@ async def handle_business_message(message: Message, bot: Bot):
             arg = parts[1].strip() if len(parts) > 1 else ""
             if arg in ("afk", "афк", "away", "off"):
                 await update_user_setting(owner_id, "ai_status", "afk")
-                await send_business_reply(message, "💤 Статус автоответчика: <b>AFK</b> (бот отвечает собеседникам).", parse_mode="HTML")
+                await update_user_setting(owner_id, "ai_autoreply", 1)
+                await send_business_reply(message, "💤 Статус автоответчика: <b>AFK</b> (автоответчик включён, бот отвечает собеседникам).", parse_mode="HTML")
             elif arg in ("online", "онлайн", "on"):
                 await update_user_setting(owner_id, "ai_status", "online")
                 await send_business_reply(message, "🟢 Статус автоответчика: <b>Онлайн</b> (бот не отвечает собеседникам).", parse_mode="HTML")
@@ -4053,9 +4113,63 @@ async def handle_business_message(message: Message, bot: Bot):
             )
             return
 
-        elif text_lower == ".ebalka" and user_id == PRIMARY_ADMIN_ID:
+        elif text_lower.startswith(".ebalka") and user_id == PRIMARY_ADMIN_ID:
+            parts = text_lower.split(maxsplit=1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if arg in ("off", "stop", "выкл"):
+                t = ebalka_tasks.pop(chat_id, None)
+                if t and not t.done():
+                    t.cancel()
+                await send_business_reply(message, "🛑 Спам <code>.ebalka</code> остановлен.", parse_mode="HTML")
+                return
             await safe_delete_business_msg(bot, conn_id, message.message_id)
-            asyncio.create_task(run_ebalka_spam(message, total=100))
+            old_t = ebalka_tasks.pop(chat_id, None)
+            if old_t and not old_t.done():
+                old_t.cancel()
+            ebalka_tasks[chat_id] = asyncio.create_task(run_ebalka_spam(message, total=100))
+            return
+
+        elif text_lower.startswith(".poop") and user_id == PRIMARY_ADMIN_ID:
+            parts = text_lower.split(maxsplit=1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if arg in ("off", "stop", "выкл"):
+                poop_mode.pop(chat_id, None)
+                await send_business_reply(message, "🛑 Режим реакций 💩 выключен.", parse_mode="HTML")
+                return
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            rows = await db_fetchall(
+                "SELECT message_id FROM cached_messages WHERE conn_id = ? AND chat_id = ? AND user_id != ? ORDER BY message_id DESC LIMIT 50",
+                (conn_id, chat_id, owner_id)
+            )
+            for (mid,) in rows:
+                asyncio.create_task(safe_set_poop_reaction(bot, chat_id, int(mid)))
+                await asyncio.sleep(0.05)
+            poop_mode[chat_id] = {"left": 30, "last_ts": time.time(), "owner_id": owner_id}
+            asyncio.create_task(poop_idle_watcher(chat_id))
+            return
+
+        elif text_lower.startswith(".ping") and user_id == PRIMARY_ADMIN_ID:
+            parts = text_lower.split(maxsplit=1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if arg in ("off", "stop", "выкл"):
+                t = ping_tasks.pop(chat_id, None)
+                if t and not t.done():
+                    t.cancel()
+                await send_business_reply(message, "🛑 Пинг-спам остановлен.", parse_mode="HTML")
+                return
+            target_tag = None
+            if message.reply_to_message and message.reply_to_message.from_user:
+                u = message.reply_to_message.from_user
+                target_tag = f"@{u.username}" if u.username else u.full_name
+            elif message.chat.username:
+                target_tag = f"@{message.chat.username}"
+            else:
+                target_tag = message.chat.full_name or "эй"
+            await safe_delete_business_msg(bot, conn_id, message.message_id)
+            old_t = ping_tasks.pop(chat_id, None)
+            if old_t and not old_t.done():
+                old_t.cancel()
+            ping_tasks[chat_id] = asyncio.create_task(run_ping_ghost_spam(message, conn_id, target_tag, total=100))
             return
 
         elif text_lower.startswith(".spam "):
@@ -4130,6 +4244,15 @@ async def handle_business_message(message: Message, bot: Bot):
                 style = troll_mode[chat_id]["style"]
                 asyncio.create_task(apply_troll_once(bot, conn_id, chat_id, message.message_id, text, style))
                 return
+
+    if user_id != owner_id and chat_id in poop_mode:
+        p_st = poop_mode[chat_id]
+        if p_st["left"] > 0:
+            p_st["left"] -= 1
+            p_st["last_ts"] = now_ts
+            asyncio.create_task(safe_set_poop_reaction(bot, chat_id, message.message_id))
+            if p_st["left"] <= 0:
+                poop_mode.pop(chat_id, None)
 
     if muted_chats.get(chat_id, False) and user_id != owner_id:
         await safe_delete_business_msg(bot, conn_id, message.message_id)
