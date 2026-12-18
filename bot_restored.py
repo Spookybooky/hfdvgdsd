@@ -356,6 +356,12 @@ COMMAND_CATEGORIES = {
                 "desc": "Делает красивый стикер-цитату с аватаркой и текстом сообщения по шаблону с анимацией ожидания и кешем.",
                 "example": "Ответь на любое сообщение текстом .q"
             },
+            "tr": {
+                "btn": "🌐 Переводчик текста",
+                "syntax": ".tr [код_языка] [текст] (или в ответ на сообщение)",
+                "desc": "Переводит текст или сообщение в реплае на нужный язык (по умолчанию ru, доступно en, kk, de, fr, es и др.).",
+                "example": ".tr en Привет, как дела?"
+            },
             "calc": {
                 "btn": "🧮 Интерактивный калькулятор",
                 "syntax": ".calc",
@@ -2246,6 +2252,69 @@ async def fetch_gdz_solution(
     if api_ans:
         return {"text": api_ans, "images": [], "source_url": "", "domain": "gdzapi"}
 
+    return None
+
+
+
+async def translate_text_gtrans(text: str, target_lang: str = "ru") -> str | None:
+    """Перевод текста через бесплатный endpoint translate.googleapis.com без API-ключей."""
+    if not text or not text.strip():
+        return None
+    url = "https://translate.googleapis.com/translate_a/single"
+    params = {
+        "client": "gtx",
+        "sl": "auto",
+        "tl": target_lang,
+        "dt": "t",
+        "q": text.strip(),
+    }
+    timeout = aiohttp.ClientTimeout(total=15, connect=6)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, params=params) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+                if isinstance(data, list) and data and isinstance(data[0], list):
+                    parts = [item[0] for item in data[0] if isinstance(item, list) and item and item[0]]
+                    res = "".join(parts).strip()
+                    return res if res else None
+    except Exception as e:
+        logging.warning(f"Ошибка перевода (.tr): {e}")
+    return None
+
+
+async def render_gdz_screenshot(url: str) -> bytes | None:
+    """Делает скриншот блока с решением на странице ГДЗ через Playwright (резерв, если нет прямой картинки)."""
+    if async_playwright is None or not url:
+        return None
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+            )
+            try:
+                page = await browser.new_page(viewport={"width": 1000, "height": 900}, device_scale_factor=2)
+                await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                await page.wait_for_timeout(1200)
+                for sel in (
+                    ".entry-content", ".task-content", ".solution-content",
+                    ".gdz-content", ".reshenie", "article", "main"
+                ):
+                    loc = page.locator(sel).first
+                    if await loc.count() > 0:
+                        try:
+                            png = await loc.screenshot(timeout=10000)
+                            if png and len(png) > 3000:
+                                return png
+                        except Exception:
+                            continue
+                return await page.screenshot(full_page=False)
+            finally:
+                await browser.close()
+    except Exception as e:
+        logging.warning(f"Playwright ошибка скриншота ГДЗ ({url}): {e}")
     return None
 
 async def ask_ai_direct(question: str) -> str | None:
@@ -4205,6 +4274,42 @@ async def handle_business_message(message: Message, bot: Bot):
             await safe_delete_own_msg(status_msg)
             return
 
+        elif text_lower == ".tr" or text_lower.startswith(".tr "):
+            raw_arg = text[3:].strip()
+            parts = raw_arg.split(maxsplit=1) if raw_arg else []
+            known_langs = {"ru", "en", "kk", "kz", "uk", "de", "fr", "es", "it", "pt", "pl", "tr", "zh", "ja", "ko", "ar"}
+            target_lang = "ru"
+            src_text = ""
+
+            if parts and parts[0].lower() in known_langs:
+                target_lang = "kk" if parts[0].lower() == "kz" else parts[0].lower()
+                src_text = parts[1].strip() if len(parts) > 1 else ""
+            else:
+                src_text = raw_arg
+
+            if not src_text and message.reply_to_message:
+                src_text = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+
+            if not src_text:
+                await send_business_reply(
+                    message,
+                    "❌ Укажи текст или ответь на сообщение: <code>.tr en Привет</code>",
+                    parse_mode="HTML"
+                )
+                return
+
+            wait_tr = await send_business_reply(message, "🌐 <i>Перевожу...</i>", parse_mode="HTML")
+            translated = await translate_text_gtrans(src_text, target_lang=target_lang)
+            if translated:
+                await safe_edit_text(
+                    wait_tr,
+                    f"🌐 <b>Перевод ({escape_html(target_lang)}):</b>\n{escape_html(translated)}",
+                    parse_mode="HTML"
+                )
+            else:
+                await safe_edit_text(wait_tr, "⚠️ Не удалось перевести текст. Попробуй позже.")
+            return
+
         elif text_lower.startswith(".l "):
             raw_arg = text[3:].strip()
             if raw_arg:
@@ -4386,6 +4491,18 @@ async def handle_gdz_callbacks(callback: CallbackQuery):
                     sent_any_photo = True
                 except Exception as e:
                     logging.warning(f"Не удалось отправить фото ГДЗ ({img_url}): {e}")
+
+            if not sent_any_photo and src_url and async_playwright is not None:
+                shot_bytes = await render_gdz_screenshot(src_url)
+                if shot_bytes:
+                    try:
+                        ph_msg = await callback.message.answer_photo(
+                            BufferedInputFile(shot_bytes, filename="gdz_solution.png")
+                        )
+                        mark_bot_touched(ph_msg.business_connection_id, ph_msg.message_id)
+                        sent_any_photo = True
+                    except Exception as e:
+                        logging.warning(f"Не удалось отправить скриншот ГДЗ: {e}")
 
             if sent_any_photo and not ans_text:
                 await callback.message.edit_text(
