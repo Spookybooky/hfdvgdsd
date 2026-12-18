@@ -243,8 +243,7 @@ async def handle_cleanup_command(
         if content_note is None:
             await _send_business_reply(message, f"⚠️ Заметка <code>{esc(n_name)}</code> не найдена.", "HTML")
         else:
-            await _send_business_reply(message, f"📌 <b>{esc(n_name)}</b>:
-{esc(content_note)}", "HTML")
+            await _send_business_reply(message, f"📌 <b>{esc(n_name)}</b>:\n{esc(content_note)}", "HTML")
         return True
 
     if text_lower == ".notes":
