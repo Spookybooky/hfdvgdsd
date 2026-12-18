@@ -29,13 +29,13 @@ def init_cleanup_module(
     db_fetchall,
     db_fetchone,
     save_runtime_kv,
-    get_owner_id,
-    safe_delete_business_msg,
-    send_business_reply,
-    escape_html,
-    muted_chats: dict[int, bool],
-    bot_deleted_messages: dict[tuple[str, int], float],
-    cleanup_bot_tracked,
+    get_owner_id=None,
+    safe_delete_business_msg=None,
+    send_business_reply=None,
+    escape_html=None,
+    muted_chats: dict[int, bool] | None = None,
+    bot_deleted_messages: dict[tuple[str, int], float] | None = None,
+    cleanup_bot_tracked=None,
 ):
     global _db_execute, _db_fetchall, _db_fetchone, _save_runtime_kv
     global _get_owner_id, _safe_delete_business_msg, _send_business_reply, _escape_html
@@ -49,17 +49,27 @@ def init_cleanup_module(
     _safe_delete_business_msg = safe_delete_business_msg
     _send_business_reply = send_business_reply
     _escape_html = escape_html
-    _muted_chats = muted_chats
-    _bot_deleted_messages = bot_deleted_messages
+    if muted_chats is not None:
+        _muted_chats = muted_chats
+    if bot_deleted_messages is not None:
+        _bot_deleted_messages = bot_deleted_messages
     _cleanup_bot_tracked = cleanup_bot_tracked
 
 
 # --- Работа с БД: таймер автоудаления и заметки ---
 
-async def get_chat_ttl(chat_id: int) -> int:
-    row = await _db_fetchone(
+async def get_chat_ttl(db_fetchone_or_chat_id, chat_id: int | None = None) -> int:
+    if chat_id is None:
+        fetcher = _db_fetchone
+        target_chat_id = int(db_fetchone_or_chat_id)
+    else:
+        fetcher = db_fetchone_or_chat_id
+        target_chat_id = int(chat_id)
+    if fetcher is None:
+        return 0
+    row = await fetcher(
         "SELECT ttl_seconds FROM chat_autodelete WHERE chat_id = ?",
-        (chat_id,)
+        (target_chat_id,)
     )
     return int(row[0]) if row else 0
 
@@ -103,10 +113,18 @@ async def delete_note(chat_id: int, name: str) -> bool:
     return (cur.rowcount or 0) > 0
 
 
-async def list_notes(chat_id: int) -> list[str]:
-    rows = await _db_fetchall(
+async def list_notes(db_fetchall_or_chat_id, chat_id: int | None = None) -> list[str]:
+    if chat_id is None:
+        fetcher = _db_fetchall
+        target_chat_id = int(db_fetchall_or_chat_id)
+    else:
+        fetcher = db_fetchall_or_chat_id
+        target_chat_id = int(chat_id)
+    if fetcher is None:
+        return []
+    rows = await fetcher(
         "SELECT name FROM chat_notes WHERE chat_id = ? ORDER BY name ASC",
-        (chat_id,)
+        (target_chat_id,)
     )
     return [r[0] for r in rows]
 
@@ -225,7 +243,8 @@ async def handle_cleanup_command(
         if content_note is None:
             await _send_business_reply(message, f"⚠️ Заметка <code>{esc(n_name)}</code> не найдена.", "HTML")
         else:
-            await _send_business_reply(message, f"📌 <b>{esc(n_name)}</b>:\n{esc(content_note)}", "HTML")
+            await _send_business_reply(message, f"📌 <b>{esc(n_name)}</b>:
+{esc(content_note)}", "HTML")
         return True
 
     if text_lower == ".notes":
@@ -327,3 +346,48 @@ async def handle_cleanup_command(
         return True
 
     return False
+
+
+async def handle_clean_notes_command(
+    *,
+    message: Message,
+    bot: Bot,
+    conn_id: str,
+    chat_id: int,
+    text: str,
+    text_lower: str,
+    now_ts: float,
+    db_execute=None,
+    db_fetchall=None,
+    db_fetchone=None,
+    muted_chats: dict[int, bool] | None = None,
+    bot_deleted_messages: dict[tuple[str, int], float] | None = None,
+    save_runtime_kv=None,
+    send_business_reply=None,
+    escape_html=None,
+    owner_id: int | None = None,
+) -> bool:
+    """Совместимость с вызовом из bot_restored.py."""
+    if any(x is not None for x in (db_execute, db_fetchall, db_fetchone, save_runtime_kv, send_business_reply, escape_html)):
+        init_cleanup_module(
+            db_execute=db_execute or _db_execute,
+            db_fetchall=db_fetchall or _db_fetchall,
+            db_fetchone=db_fetchone or _db_fetchone,
+            save_runtime_kv=save_runtime_kv or _save_runtime_kv,
+            send_business_reply=send_business_reply or _send_business_reply,
+            escape_html=escape_html or _escape_html,
+            muted_chats=muted_chats if muted_chats is not None else _muted_chats,
+            bot_deleted_messages=bot_deleted_messages if bot_deleted_messages is not None else _bot_deleted_messages,
+            cleanup_bot_tracked=_cleanup_bot_tracked,
+        )
+    resolved_owner = owner_id if owner_id is not None else (message.from_user.id if message.from_user else 0)
+    return await handle_cleanup_command(
+        message,
+        bot,
+        conn_id=conn_id,
+        owner_id=resolved_owner,
+        chat_id=chat_id,
+        text=text,
+        text_lower=text_lower,
+        now_ts=now_ts,
+    )
